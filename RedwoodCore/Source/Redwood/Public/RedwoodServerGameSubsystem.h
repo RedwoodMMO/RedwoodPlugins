@@ -116,6 +116,9 @@ public:
   TSharedPtr<FJsonObject> CreatePlayerCharacterDataObject(
     APlayerState *PlayerState, bool bForce
   );
+  // Marks a character's columns dirty again after a save the backend
+  // didn't accept, so the next flush sends them.
+  static void MarkCharacterSaveForRetry(APlayerState *PlayerState);
   void FlushZoneData();
 
   void InitialDataLoad(FRedwoodDelegate OnComplete);

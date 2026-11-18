@@ -234,6 +234,18 @@ public:
     return bAbilitySystemDirty;
   }
 
+  // Marks every column this component uses as dirty, so the next flush
+  // sends all of them (used to retry a save the backend didn't accept).
+  void MarkAllDirty() {
+    MarkCharacterCreatorDataDirty();
+    MarkMetadataDirty();
+    MarkEquippedInventoryDirty();
+    MarkNonequippedInventoryDirty();
+    MarkProgressDirty();
+    MarkDataDirty();
+    MarkAbilitySystemDirty();
+  }
+
   void ClearDirtyFlags() {
     bPlayerDataDirty = false;
     bCharacterCreatorDataDirty = false;

@@ -1090,6 +1090,8 @@ void URedwoodServerGameSubsystem::FlushPlayerCharacterData(
   }
 
   TArray<TSharedPtr<FJsonValue>> CharactersArray;
+  // Who is in this save, to mark them dirty again if it fails.
+  TMap<FString, TWeakObjectPtr<APlayerState>> SentPlayerStates;
   for (TObjectPtr<APlayerState> PlayerState : PlayerArray) {
     TSharedPtr<FJsonObject> CharacterObject =
       CreatePlayerCharacterDataObject(PlayerState, bForce);
@@ -1098,6 +1100,9 @@ void URedwoodServerGameSubsystem::FlushPlayerCharacterData(
       TSharedPtr<FJsonValueObject> Value =
         MakeShareable(new FJsonValueObject(CharacterObject));
       CharactersArray.Add(Value);
+      SentPlayerStates.Add(
+        CharacterObject->GetStringField(TEXT("characterId")), PlayerState.Get()
+      );
 
       if (!bUseBackend) {
         // save to disk
@@ -1113,7 +1118,76 @@ void URedwoodServerGameSubsystem::FlushPlayerCharacterData(
   Payload->SetStringField(TEXT("id"), TEXT("game-server"));
 
   if (bUseBackend && CharactersArray.Num() > 0) {
-    Sidecar->Emit(TEXT("realm:characters:set:server"), Payload);
+    Sidecar->Emit(
+      TEXT("realm:characters:set:server"),
+      Payload,
+      [SentPlayerStates](auto Response) {
+        TSharedPtr<FJsonObject> MessageStruct =
+          Response.Num() > 0 && Response[0].IsValid()
+          ? Response[0]->AsObject()
+          : nullptr;
+        FString Error = MessageStruct.IsValid()
+          ? MessageStruct->GetStringField(TEXT("error"))
+          : TEXT("Empty response");
+
+        if (!Error.IsEmpty()) {
+          // The whole save failed (for example the sidecar's relay timed
+          // out), so nothing in it may have been written. The dirty flags
+          // were already cleared; set them again so the next flush retries.
+          UE_LOG(
+            LogRedwood,
+            Error,
+            TEXT("Failed to save %d character(s), retrying on the next flush: %s"),
+            SentPlayerStates.Num(),
+            *Error
+          );
+          for (const auto &Entry : SentPlayerStates) {
+            MarkCharacterSaveForRetry(Entry.Value.Get());
+          }
+          return;
+        }
+
+        // Characters the backend refused: not bound to this game server (the
+        // player left or moved on), or their row failed to update. Resending
+        // won't help a binding, so these are only reported.
+        const TArray<TSharedPtr<FJsonValue>> *Rejected = nullptr;
+        if (MessageStruct->TryGetArrayField(
+              TEXT("rejectedCharacterIds"), Rejected
+            )) {
+          for (const TSharedPtr<FJsonValue> &Id : *Rejected) {
+            UE_LOG(
+              LogRedwood,
+              Error,
+              TEXT("Backend rejected the save of character %s"),
+              *Id->AsString()
+            );
+          }
+        }
+      }
+    );
+  }
+}
+
+void URedwoodServerGameSubsystem::MarkCharacterSaveForRetry(
+  APlayerState *PlayerState
+) {
+  if (!IsValid(PlayerState)) {
+    return;
+  }
+
+  // The character components hold the latest state (a player-state save is
+  // applied to them when it is sent), so retrying through them resends it
+  // without broadcasting OnRedwoodCharacterUpdated again.
+  TArray<URedwoodCharacterComponent *> CharacterComponents;
+  PlayerState->GetComponents<URedwoodCharacterComponent>(CharacterComponents);
+  if (APawn *Pawn = PlayerState->GetPawn()) {
+    TArray<URedwoodCharacterComponent *> PawnCharacterComponents;
+    Pawn->GetComponents<URedwoodCharacterComponent>(PawnCharacterComponents);
+    CharacterComponents.Append(PawnCharacterComponents);
+  }
+
+  for (URedwoodCharacterComponent *CharacterComponent : CharacterComponents) {
+    CharacterComponent->MarkAllDirty();
   }
 }
 
@@ -1172,6 +1246,16 @@ URedwoodServerGameSubsystem::CreatePlayerCharacterDataObject(
       TEXT("Flushing character %s"),
       *PlayerStateComponent->RedwoodCharacter.Name
     );
+
+    // Which columns of a character component go into this save. A forced
+    // save (logout) sends every column the component uses; otherwise only
+    // dirty ones with a backend, and every used one when saving to disk.
+    auto ShouldSaveColumn = [bForce, bUseBackend](bool bUse, bool bDirty) {
+      if (bForce) {
+        return bUse;
+      }
+      return bUseBackend ? bDirty : bUse;
+    };
 
     bool bIsDirty = false;
     TSharedPtr<FJsonObject> CharacterObject = MakeShareable(new FJsonObject);
@@ -1306,13 +1390,18 @@ URedwoodServerGameSubsystem::CreatePlayerCharacterDataObject(
         );
       }
 
+      // Cleared before the broadcast, which runs every component's
+      // deserialization (and may mark component columns dirty). Left set,
+      // every later flush would resend these columns and broadcast again.
+      PlayerStateComponent->ClearDirtyFlags();
       PlayerStateComponent->OnRedwoodCharacterUpdated.Broadcast();
 
       bIsDirty = true;
     } else {
       for (URedwoodCharacterComponent *CharacterComponent :
            CharacterComponents) {
-        if (bUseBackend && // always fill out if not using the backend
+        // always fill out if not using the backend, or on a forced save
+        if (bUseBackend && !bForce &&
               !CharacterComponent->IsCharacterCreatorDataDirty() &&
               !CharacterComponent->IsMetadataDirty() &&
               !CharacterComponent->IsEquippedInventoryDirty() &&
@@ -1348,8 +1437,10 @@ URedwoodServerGameSubsystem::CreatePlayerCharacterDataObject(
 
         AActor *ComponentOwner = CharacterComponent->GetOwner();
 
-        if (bForce || bUseBackend ? CharacterComponent->IsCharacterCreatorDataDirty()
-                          : CharacterComponent->bUseCharacterCreatorData) {
+        if (ShouldSaveColumn(
+              CharacterComponent->bUseCharacterCreatorData,
+              CharacterComponent->IsCharacterCreatorDataDirty()
+            )) {
           USIOJsonObject *CharacterCreatorData =
             URedwoodCommonGameSubsystem::SerializeBackendData(
               CharacterComponent->bStoreDataInActor
@@ -1367,8 +1458,10 @@ URedwoodServerGameSubsystem::CreatePlayerCharacterDataObject(
           }
         }
 
-        if (bForce || bUseBackend ? CharacterComponent->IsMetadataDirty()
-                          : CharacterComponent->bUseMetadata) {
+        if (ShouldSaveColumn(
+              CharacterComponent->bUseMetadata,
+              CharacterComponent->IsMetadataDirty()
+            )) {
           USIOJsonObject *Metadata =
             URedwoodCommonGameSubsystem::SerializeBackendData(
               CharacterComponent->bStoreDataInActor
@@ -1384,8 +1477,10 @@ URedwoodServerGameSubsystem::CreatePlayerCharacterDataObject(
           }
         }
 
-        if (bForce || bUseBackend ? CharacterComponent->IsEquippedInventoryDirty()
-                          : CharacterComponent->bUseEquippedInventory) {
+        if (ShouldSaveColumn(
+              CharacterComponent->bUseEquippedInventory,
+              CharacterComponent->IsEquippedInventoryDirty()
+            )) {
           USIOJsonObject *EquippedInventory =
             URedwoodCommonGameSubsystem::SerializeBackendData(
               CharacterComponent->bStoreDataInActor
@@ -1402,8 +1497,10 @@ URedwoodServerGameSubsystem::CreatePlayerCharacterDataObject(
           }
         }
 
-        if (bForce || bUseBackend ? CharacterComponent->IsNonequippedInventoryDirty()
-                          : CharacterComponent->bUseNonequippedInventory) {
+        if (ShouldSaveColumn(
+              CharacterComponent->bUseNonequippedInventory,
+              CharacterComponent->IsNonequippedInventoryDirty()
+            )) {
           USIOJsonObject *NonequippedInventory =
             URedwoodCommonGameSubsystem::SerializeBackendData(
               CharacterComponent->bStoreDataInActor
@@ -1421,8 +1518,10 @@ URedwoodServerGameSubsystem::CreatePlayerCharacterDataObject(
           }
         }
 
-        if (bForce || bUseBackend ? CharacterComponent->IsProgressDirty()
-                          : CharacterComponent->bUseProgress) {
+        if (ShouldSaveColumn(
+              CharacterComponent->bUseProgress,
+              CharacterComponent->IsProgressDirty()
+            )) {
           USIOJsonObject *Progress =
             URedwoodCommonGameSubsystem::SerializeBackendData(
               CharacterComponent->bStoreDataInActor
@@ -1438,7 +1537,10 @@ URedwoodServerGameSubsystem::CreatePlayerCharacterDataObject(
           }
         }
 
-        if (bForce || bUseBackend ? CharacterComponent->IsDataDirty() : CharacterComponent->bUseData) {
+        if (ShouldSaveColumn(
+              CharacterComponent->bUseData,
+              CharacterComponent->IsDataDirty()
+            )) {
           USIOJsonObject *CharData =
             URedwoodCommonGameSubsystem::SerializeBackendData(
               CharacterComponent->bStoreDataInActor
@@ -1454,8 +1556,10 @@ URedwoodServerGameSubsystem::CreatePlayerCharacterDataObject(
           }
         }
 
-        if (bForce || bUseBackend ? CharacterComponent->IsAbilitySystemDirty()
-                          : CharacterComponent->bUseAbilitySystem) {
+        if (ShouldSaveColumn(
+              CharacterComponent->bUseAbilitySystem,
+              CharacterComponent->IsAbilitySystemDirty()
+            )) {
           USIOJsonObject *AbilitySystem =
             URedwoodCommonGameSubsystem::SerializeBackendData(
               CharacterComponent->bStoreDataInActor
