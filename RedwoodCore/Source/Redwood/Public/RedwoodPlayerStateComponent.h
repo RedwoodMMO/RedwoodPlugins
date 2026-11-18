@@ -36,6 +36,15 @@ public:
   // one (older backends). NOT AVAILABLE ON CLIENTS
   int32 RedwoodHolderEpoch = 0;
 
+  // Character op outcomes not yet saved; each save sends them with the
+  // character's columns, and a save the backend accepted removes them.
+  // NOT AVAILABLE ON CLIENTS
+  TArray<TSharedPtr<FJsonObject>> PendingOpOutcomes;
+
+  // Ops being applied by the game or waiting for their save, so a repeated
+  // claim doesn't hand them out twice. NOT AVAILABLE ON CLIENTS
+  TSet<FString> OpsInFlight;
+
   UFUNCTION(BlueprintCallable, BlueprintAuthorityOnly, Category = "Redwood")
   void MarkCharacterDataDirty() {
     bCharacterDataDirty = true;

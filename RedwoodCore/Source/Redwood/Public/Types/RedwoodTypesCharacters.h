@@ -6,6 +6,8 @@
 
 #include "RedwoodTypesCharacters.generated.h"
 
+class APlayerState;
+
 USTRUCT(BlueprintType)
 struct FRedwoodCharacterBackend {
   GENERATED_BODY()
@@ -132,4 +134,63 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(
   FRedwoodListRealmContactsOutputDynamicDelegate,
   FRedwoodListRealmContactsOutput,
   Data
+);
+
+// How a game server settles a character op (see
+// URedwoodServerGameSubsystem::CompleteCharacterOp).
+UENUM(BlueprintType)
+enum class ERedwoodCharacterOpOutcome : uint8 {
+  // The op's effect is in the character's state; it is saved together with
+  // the acknowledgement.
+  Applied,
+  // Refused for good (with a reason).
+  Rejected,
+  // Deliver it again later (for example the inventory is full).
+  Retry
+};
+
+// A change the backend queued for a character this server holds: a
+// plugin's (marketplace.delivery, ...), a game type (game.*), or a
+// built-in, which the plugin applies itself.
+USTRUCT(BlueprintType)
+struct FRedwoodCharacterOp {
+  GENERATED_BODY()
+
+  UPROPERTY(BlueprintReadOnly, Category = "Redwood")
+  FString Id;
+
+  UPROPERTY(BlueprintReadOnly, Category = "Redwood")
+  FString CharacterId;
+
+  // Delivery order within the character.
+  UPROPERTY(BlueprintReadOnly, Category = "Redwood")
+  int32 Seq = 0;
+
+  UPROPERTY(BlueprintReadOnly, Category = "Redwood")
+  FString Type;
+
+  UPROPERTY(BlueprintReadOnly, Category = "Redwood")
+  USIOJsonObject *Payload = nullptr;
+
+  // Times this op was delivered (or tried offline), including this one.
+  UPROPERTY(BlueprintReadOnly, Category = "Redwood")
+  int32 Attempts = 0;
+};
+
+UDELEGATE()
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(
+  FRedwoodCharacterOpDynamicDelegate,
+  APlayerState *,
+  PlayerState,
+  FRedwoodCharacterOp,
+  Op
+);
+
+UDELEGATE()
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(
+  FRedwoodCharacterSectionReloadedDynamicDelegate,
+  APlayerState *,
+  PlayerState,
+  FString,
+  Section
 );

@@ -406,6 +406,25 @@ void URedwoodServerGameSubsystem::InitializeSidecar() {
   );
 
   Sidecar->OnEvent(
+    TEXT("realm:characters:ops-available"),
+    [this](const FString &Event, const TSharedPtr<FJsonValue> &Message) {
+      const TSharedPtr<FJsonObject> *Object = nullptr;
+      const TArray<TSharedPtr<FJsonValue>> *CharacterIds = nullptr;
+      if (
+        Message->TryGetObject(Object) && Object &&
+        (*Object)->TryGetArrayField(TEXT("characterIds"), CharacterIds)
+      ) {
+        for (const TSharedPtr<FJsonValue> &Id : *CharacterIds) {
+          if (APlayerState *PlayerState =
+                FindPlayerStateByCharacterId(Id->AsString())) {
+            ClaimCharacterOps(PlayerState);
+          }
+        }
+      }
+    }
+  );
+
+  Sidecar->OnEvent(
     TEXT("realm:servers:session:sync:new"),
     [this](const FString &Event, const TSharedPtr<FJsonValue> &Message) {
       const TSharedPtr<FJsonObject> *Object;
@@ -1115,6 +1134,9 @@ void URedwoodServerGameSubsystem::FlushPlayerCharacterData(
   TMap<FString, TWeakObjectPtr<APlayerState>> SentPlayerStates;
   // The hold each save was made under, to tell a lost hold from a newer one.
   TMap<FString, int32> SentEpochs;
+  // The op outcomes each save carried, removed from the pending list once
+  // the backend accepted the save.
+  TMap<FString, TArray<FString>> SentOpIds;
   for (TObjectPtr<APlayerState> PlayerState : PlayerArray) {
     TSharedPtr<FJsonObject> CharacterObject =
       CreatePlayerCharacterDataObject(PlayerState, bForce);
@@ -1129,6 +1151,13 @@ void URedwoodServerGameSubsystem::FlushPlayerCharacterData(
       int32 SentEpoch = 0;
       CharacterObject->TryGetNumberField(TEXT("holderEpoch"), SentEpoch);
       SentEpochs.Add(SentCharacterId, SentEpoch);
+      const TArray<TSharedPtr<FJsonValue>> *SentOps = nullptr;
+      if (CharacterObject->TryGetArrayField(TEXT("ops"), SentOps)) {
+        TArray<FString> &Ids = SentOpIds.Add(SentCharacterId);
+        for (const TSharedPtr<FJsonValue> &Outcome : *SentOps) {
+          Ids.Add(Outcome->AsObject()->GetStringField(TEXT("id")));
+        }
+      }
 
       if (!bUseBackend) {
         // save to disk
@@ -1147,7 +1176,7 @@ void URedwoodServerGameSubsystem::FlushPlayerCharacterData(
     Sidecar->Emit(
       TEXT("realm:characters:set:server"),
       Payload,
-      [SentPlayerStates, SentEpochs](auto Response) {
+      [SentPlayerStates, SentEpochs, SentOpIds](auto Response) {
         TSharedPtr<FJsonObject> MessageStruct =
           Response.Num() > 0 && Response[0].IsValid()
           ? Response[0]->AsObject()
@@ -1176,17 +1205,45 @@ void URedwoodServerGameSubsystem::FlushPlayerCharacterData(
         // Characters the backend refused: not bound to this game server (the
         // player left or moved on), or their row failed to update. Resending
         // won't help a binding, so these are only reported.
+        TSet<FString> RejectedIds;
         const TArray<TSharedPtr<FJsonValue>> *Rejected = nullptr;
         if (MessageStruct->TryGetArrayField(
               TEXT("rejectedCharacterIds"), Rejected
             )) {
           for (const TSharedPtr<FJsonValue> &Id : *Rejected) {
+            RejectedIds.Add(Id->AsString());
             UE_LOG(
               LogRedwood,
               Error,
               TEXT("Backend rejected the save of character %s"),
               *Id->AsString()
             );
+          }
+        }
+
+        // Op outcomes in an accepted save are settled; drop them.
+        for (const auto &Entry : SentOpIds) {
+          if (RejectedIds.Contains(Entry.Key)) {
+            continue;
+          }
+          const TWeakObjectPtr<APlayerState> *Sent =
+            SentPlayerStates.Find(Entry.Key);
+          APlayerState *SentState = Sent ? Sent->Get() : nullptr;
+          URedwoodPlayerStateComponent *Component = IsValid(SentState)
+            ? SentState->FindComponentByClass<URedwoodPlayerStateComponent>()
+            : nullptr;
+          if (!IsValid(Component)) {
+            continue;
+          }
+          Component->PendingOpOutcomes.RemoveAll(
+            [&Entry](const TSharedPtr<FJsonObject> &Outcome) {
+              return Entry.Value.Contains(
+                Outcome->GetStringField(TEXT("id"))
+              );
+            }
+          );
+          for (const FString &OpId : Entry.Value) {
+            Component->OpsInFlight.Remove(OpId);
           }
         }
 
@@ -1351,6 +1408,18 @@ URedwoodServerGameSubsystem::CreatePlayerCharacterDataObject(
       CharacterObject->SetNumberField(
         TEXT("holderEpoch"), PlayerStateComponent->RedwoodHolderEpoch
       );
+    }
+
+    // Character op outcomes are settled in the same transaction as this
+    // save's columns, so the ops' effects and acknowledgements commit
+    // together (or neither does, and the outcomes are sent again).
+    if (bUseBackend && PlayerStateComponent->PendingOpOutcomes.Num() > 0) {
+      TArray<TSharedPtr<FJsonValue>> OpsArray;
+      for (const TSharedPtr<FJsonObject> &Outcome :
+           PlayerStateComponent->PendingOpOutcomes) {
+        OpsArray.Add(MakeShareable(new FJsonValueObject(Outcome)));
+      }
+      CharacterObject->SetArrayField(TEXT("ops"), OpsArray);
     }
 
     if (!PlayerStateComponent->bTransferring && Pawn) {
@@ -2852,4 +2921,277 @@ void URedwoodServerGameSubsystem::UpdatePlayerStateComponentPartyIds() {
 
 void URedwoodServerGameSubsystem::RequestEngineExit(bool bForce) {
   FGenericPlatformMisc::RequestExit(bForce);
+}
+
+// ---------------------------------------------------------------------------
+// Character ops
+
+APlayerState *URedwoodServerGameSubsystem::FindPlayerStateByCharacterId(
+  const FString &CharacterId
+) const {
+  UWorld *World = GetWorld();
+  AGameStateBase *GameState = IsValid(World) ? World->GetGameState() : nullptr;
+  if (!IsValid(GameState)) {
+    return nullptr;
+  }
+  for (APlayerState *PlayerState : GameState->PlayerArray) {
+    URedwoodPlayerStateComponent *Component = IsValid(PlayerState)
+      ? PlayerState->FindComponentByClass<URedwoodPlayerStateComponent>()
+      : nullptr;
+    if (IsValid(Component) && Component->RedwoodCharacter.Id == CharacterId) {
+      return PlayerState;
+    }
+  }
+  return nullptr;
+}
+
+void URedwoodServerGameSubsystem::ClaimCharacterOps(APlayerState *PlayerState) {
+  URedwoodPlayerStateComponent *Component = IsValid(PlayerState)
+    ? PlayerState->FindComponentByClass<URedwoodPlayerStateComponent>()
+    : nullptr;
+  if (
+    !IsValid(Component) || Component->RedwoodCharacter.Id.IsEmpty() ||
+    !Sidecar.IsValid() || !Sidecar->bIsConnected ||
+    !URedwoodCommonGameSubsystem::ShouldUseBackend(GetWorld())
+  ) {
+    return;
+  }
+
+  TSharedPtr<FJsonObject> Character = MakeShareable(new FJsonObject);
+  Character->SetStringField(TEXT("characterId"), Component->RedwoodCharacter.Id);
+  if (Component->RedwoodHolderEpoch > 0) {
+    Character->SetNumberField(TEXT("holderEpoch"), Component->RedwoodHolderEpoch);
+  }
+  TArray<TSharedPtr<FJsonValue>> Characters;
+  Characters.Add(MakeShareable(new FJsonValueObject(Character)));
+
+  TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
+  Payload->SetStringField(TEXT("id"), TEXT("game-server"));
+  Payload->SetArrayField(TEXT("characters"), Characters);
+
+  TWeakObjectPtr<APlayerState> WeakPlayerState(PlayerState);
+  Sidecar->Emit(
+    TEXT("realm:characters:ops:claim"),
+    Payload,
+    [this, WeakPlayerState](auto Response) {
+      APlayerState *PlayerState = WeakPlayerState.Get();
+      TSharedPtr<FJsonObject> Message =
+        Response.Num() > 0 && Response[0].IsValid() ? Response[0]->AsObject()
+                                                    : nullptr;
+      if (!IsValid(PlayerState) || !Message.IsValid()) {
+        return;
+      }
+      FString Error = Message->GetStringField(TEXT("error"));
+      if (!Error.IsEmpty()) {
+        UE_LOG(LogRedwood, Warning, TEXT("Failed to claim character ops: %s"), *Error);
+        return;
+      }
+      const TArray<TSharedPtr<FJsonValue>> *Ops = nullptr;
+      if (!Message->TryGetArrayField(TEXT("ops"), Ops)) {
+        return;
+      }
+      for (const TSharedPtr<FJsonValue> &Value : *Ops) {
+        TSharedPtr<FJsonObject> Object = Value->AsObject();
+        if (!Object.IsValid()) {
+          continue;
+        }
+        FRedwoodCharacterOp Op;
+        Op.Id = Object->GetStringField(TEXT("id"));
+        Op.CharacterId = Object->GetStringField(TEXT("characterId"));
+        Object->TryGetNumberField(TEXT("seq"), Op.Seq);
+        Op.Type = Object->GetStringField(TEXT("type"));
+        Object->TryGetNumberField(TEXT("attempts"), Op.Attempts);
+        Op.Payload = NewObject<USIOJsonObject>();
+        const TSharedPtr<FJsonObject> *PayloadObject = nullptr;
+        if (Object->TryGetObjectField(TEXT("payload"), PayloadObject)) {
+          Op.Payload->SetRootObject(*PayloadObject);
+        }
+        ApplyCharacterOp(PlayerState, Op);
+      }
+    }
+  );
+}
+
+/** RFC 7396 JSON merge patch. */
+static TSharedPtr<FJsonObject> RedwoodMergePatch(
+  const TSharedPtr<FJsonObject> &Target, const TSharedPtr<FJsonObject> &Patch
+) {
+  TSharedPtr<FJsonObject> Out = MakeShareable(new FJsonObject);
+  if (Target.IsValid()) {
+    Out->Values = Target->Values;
+  }
+  if (!Patch.IsValid()) {
+    return Out;
+  }
+  for (const auto &Entry : Patch->Values) {
+    if (!Entry.Value.IsValid() || Entry.Value->IsNull()) {
+      Out->RemoveField(Entry.Key);
+      continue;
+    }
+    const TSharedPtr<FJsonObject> *PatchObject = nullptr;
+    if (Entry.Value->TryGetObject(PatchObject)) {
+      const TSharedPtr<FJsonObject> *Existing = nullptr;
+      TSharedPtr<FJsonObject> Base;
+      if (Out->TryGetObjectField(Entry.Key, Existing)) {
+        Base = *Existing;
+      }
+      Out->SetObjectField(Entry.Key, RedwoodMergePatch(Base, *PatchObject));
+    } else {
+      Out->SetField(Entry.Key, Entry.Value);
+    }
+  }
+  return Out;
+}
+
+void URedwoodServerGameSubsystem::ApplyCharacterOp(
+  APlayerState *PlayerState, const FRedwoodCharacterOp &Op
+) {
+  URedwoodPlayerStateComponent *Component =
+    PlayerState->FindComponentByClass<URedwoodPlayerStateComponent>();
+  if (!IsValid(Component) || Component->OpsInFlight.Contains(Op.Id)) {
+    return;
+  }
+  Component->OpsInFlight.Add(Op.Id);
+
+  TSharedPtr<FJsonObject> Payload = IsValid(Op.Payload)
+    ? Op.Payload->GetRootObject()
+    : MakeShareable(new FJsonObject);
+
+  if (
+    Op.Type == TEXT("redwood.section.replace") ||
+    Op.Type == TEXT("redwood.section.patch")
+  ) {
+    FString Section = Payload->GetStringField(TEXT("section"));
+    FRedwoodCharacterBackend &Character = Component->RedwoodCharacter;
+    USIOJsonObject **Column = nullptr;
+    if (Section == TEXT("metadata")) {
+      Column = &Character.Metadata;
+    } else if (Section == TEXT("equippedInventory")) {
+      Column = &Character.EquippedInventory;
+    } else if (Section == TEXT("nonequippedInventory")) {
+      Column = &Character.NonequippedInventory;
+    } else if (Section == TEXT("progress")) {
+      Column = &Character.Progress;
+    } else if (Section == TEXT("data")) {
+      Column = &Character.Data;
+    }
+    if (Column == nullptr) {
+      CompleteCharacterOp(
+        PlayerState, Op.Id, ERedwoodCharacterOpOutcome::Rejected, nullptr,
+        FString::Printf(TEXT("Unknown section %s"), *Section), 0
+      );
+      return;
+    }
+
+    TSharedPtr<FJsonObject> Current;
+    if (IsValid(*Column)) {
+      Current = (*Column)->GetRootObject();
+    }
+    TSharedPtr<FJsonObject> Next;
+    const TSharedPtr<FJsonObject> *Body = nullptr;
+    if (Op.Type == TEXT("redwood.section.replace")) {
+      Next = Payload->TryGetObjectField(TEXT("value"), Body) ? *Body : nullptr;
+    } else {
+      Next = RedwoodMergePatch(
+        Current,
+        Payload->TryGetObjectField(TEXT("mergePatch"), Body) ? *Body : nullptr
+      );
+    }
+    if (!IsValid(*Column)) {
+      *Column = NewObject<USIOJsonObject>();
+    }
+    (*Column)->SetRootObject(Next.IsValid() ? Next : MakeShareable(new FJsonObject));
+
+    // Load the new value into every component that maps the column, so its
+    // struct (what the save sends) holds the op's effect.
+    TArray<URedwoodCharacterComponent *> CharacterComponents;
+    PlayerState->GetComponents<URedwoodCharacterComponent>(CharacterComponents);
+    if (APawn *Pawn = PlayerState->GetPawn()) {
+      TArray<URedwoodCharacterComponent *> PawnComponents;
+      Pawn->GetComponents<URedwoodCharacterComponent>(PawnComponents);
+      CharacterComponents.Append(PawnComponents);
+    }
+    for (URedwoodCharacterComponent *CharacterComponent : CharacterComponents) {
+      CharacterComponent->ReloadCharacterColumn(Section);
+    }
+    OnCharacterSectionReloaded.Broadcast(PlayerState, Section);
+
+    CompleteCharacterOp(
+      PlayerState, Op.Id, ERedwoodCharacterOpOutcome::Applied, nullptr, TEXT(""), 0
+    );
+    return;
+  }
+
+  if (Op.Type == TEXT("redwood.kick")) {
+    FString Reason = Payload->HasField(TEXT("reason"))
+      ? Payload->GetStringField(TEXT("reason"))
+      : TEXT("Disconnected by the server");
+    // Recorded first: the logout save carries the acknowledgement.
+    TSharedPtr<FJsonObject> Outcome = MakeShareable(new FJsonObject);
+    Outcome->SetStringField(TEXT("id"), Op.Id);
+    Outcome->SetStringField(TEXT("outcome"), TEXT("applied"));
+    Component->PendingOpOutcomes.Add(Outcome);
+
+    APlayerController *PlayerController =
+      Cast<APlayerController>(PlayerState->GetOwningController());
+    UWorld *World = PlayerState->GetWorld();
+    AGameModeBase *GameMode = IsValid(World) ? World->GetAuthGameMode() : nullptr;
+    if (IsValid(PlayerController) && IsValid(GameMode) && IsValid(GameMode->GameSession)) {
+      GameMode->GameSession->KickPlayer(PlayerController, FText::FromString(Reason));
+    }
+    return;
+  }
+
+  // Plugin and game types: the game applies them, then calls
+  // CompleteCharacterOp. Without a listener, the op stays pending.
+  if (!OnCharacterOp.IsBound()) {
+    Component->OpsInFlight.Remove(Op.Id);
+    return;
+  }
+  OnCharacterOp.Broadcast(PlayerState, Op);
+}
+
+void URedwoodServerGameSubsystem::CompleteCharacterOp(
+  APlayerState *PlayerState,
+  const FString &OpId,
+  ERedwoodCharacterOpOutcome Outcome,
+  USIOJsonObject *Result,
+  const FString &Reason,
+  float RetryAfterSeconds
+) {
+  URedwoodPlayerStateComponent *Component = IsValid(PlayerState)
+    ? PlayerState->FindComponentByClass<URedwoodPlayerStateComponent>()
+    : nullptr;
+  if (!IsValid(Component)) {
+    return;
+  }
+
+  TSharedPtr<FJsonObject> Entry = MakeShareable(new FJsonObject);
+  Entry->SetStringField(TEXT("id"), OpId);
+  switch (Outcome) {
+    case ERedwoodCharacterOpOutcome::Applied:
+      Entry->SetStringField(TEXT("outcome"), TEXT("applied"));
+      if (IsValid(Result) && Result->GetRootObject().IsValid()) {
+        Entry->SetObjectField(TEXT("result"), Result->GetRootObject());
+      }
+      break;
+    case ERedwoodCharacterOpOutcome::Rejected:
+      Entry->SetStringField(TEXT("outcome"), TEXT("rejected"));
+      Entry->SetStringField(TEXT("reason"), Reason.IsEmpty() ? TEXT("rejected") : Reason);
+      break;
+    case ERedwoodCharacterOpOutcome::Retry:
+      Entry->SetStringField(TEXT("outcome"), TEXT("retry"));
+      Entry->SetNumberField(
+        TEXT("retryAfterMs"), FMath::Max(RetryAfterSeconds, 0.f) * 1000.0
+      );
+      break;
+  }
+  Component->PendingOpOutcomes.Add(Entry);
+  Component->OpsInFlight.Add(OpId);
+
+  // Save now, with every column, so the op's effect is in the same save as
+  // its acknowledgement.
+  TArray<APlayerState *> FlushArray;
+  FlushArray.Add(PlayerState);
+  FlushPlayerCharacterData(FlushArray, true);
 }

@@ -123,6 +123,45 @@ public:
   // Disconnects a player whose save was refused as stale, if the player
   // still has the hold the save was made under.
   static void KickLostCharacter(APlayerState *PlayerState, int32 SentEpoch);
+
+  // Character ops: changes the backend queued for characters this server
+  // holds. They are claimed when a player joins and when the backend says
+  // more are waiting. Built-in section ops and kicks are applied by the
+  // plugin; every other type is broadcast here. Apply it with your game's
+  // rules, then call CompleteCharacterOp (an op nobody completes stays
+  // pending and is delivered again on the next claim).
+  UPROPERTY(BlueprintAssignable, Category = "Redwood")
+  FRedwoodCharacterOpDynamicDelegate OnCharacterOp;
+
+  // A built-in op changed a column of a player's character; the character
+  // components that map it were already reloaded. Refresh derived state.
+  UPROPERTY(BlueprintAssignable, Category = "Redwood")
+  FRedwoodCharacterSectionReloadedDynamicDelegate OnCharacterSectionReloaded;
+
+  // Settles an op from OnCharacterOp, after its effect is in the character's
+  // state (the character component structs). Saves the character right
+  // away, with the acknowledgement in the same save. Result (Applied) is
+  // kept on the op for its source; Reason is for Rejected.
+  UFUNCTION(BlueprintCallable, BlueprintAuthorityOnly, Category = "Redwood")
+  void CompleteCharacterOp(
+    APlayerState *PlayerState,
+    const FString &OpId,
+    ERedwoodCharacterOpOutcome Outcome,
+    USIOJsonObject *Result,
+    const FString &Reason,
+    float RetryAfterSeconds
+  );
+
+  // Fetches and applies the player's pending character ops.
+  UFUNCTION(BlueprintCallable, BlueprintAuthorityOnly, Category = "Redwood")
+  void ClaimCharacterOps(APlayerState *PlayerState);
+
+  APlayerState *FindPlayerStateByCharacterId(const FString &CharacterId) const;
+
+private:
+  void ApplyCharacterOp(APlayerState *PlayerState, const FRedwoodCharacterOp &Op);
+
+public:
   void FlushZoneData();
 
   void InitialDataLoad(FRedwoodDelegate OnComplete);

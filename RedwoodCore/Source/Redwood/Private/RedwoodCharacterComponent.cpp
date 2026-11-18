@@ -565,3 +565,82 @@ void URedwoodCharacterComponent::RedwoodPlayerStateCharacterUpdated() {
 void URedwoodCharacterComponent::OnRep_RedwoodCharacterUpdated() {
   OnRedwoodCharacterUpdated.Broadcast();
 }
+
+bool URedwoodCharacterComponent::ReloadCharacterColumn(const FString &Section) {
+  if (GetOwnerRole() != ROLE_Authority) {
+    return false;
+  }
+
+  APawn *Pawn = Cast<APawn>(GetOwner());
+  AController *Controller = IsValid(Pawn) ? Pawn->GetController() : nullptr;
+  APlayerState *PlayerState = IsValid(Controller)
+    ? Cast<APlayerState>(Controller->PlayerState)
+    : Cast<APlayerState>(GetOwner());
+  URedwoodPlayerStateComponent *PlayerStateComponent = IsValid(PlayerState)
+    ? PlayerState->FindComponentByClass<URedwoodPlayerStateComponent>()
+    : nullptr;
+  if (!IsValid(PlayerStateComponent)) {
+    return false;
+  }
+
+  const FRedwoodCharacterBackend &Character =
+    PlayerStateComponent->RedwoodCharacter;
+
+  bool bUse = false;
+  USIOJsonObject *Value = nullptr;
+  const FString *VariableName = nullptr;
+  int32 Version = 0;
+  TFunction<void()> MarkDirty;
+
+  if (Section == TEXT("metadata")) {
+    bUse = bUseMetadata;
+    Value = Character.Metadata;
+    VariableName = &MetadataVariableName;
+    Version = LatestMetadataSchemaVersion;
+    MarkDirty = [this]() { MarkMetadataDirty(); };
+  } else if (Section == TEXT("equippedInventory")) {
+    bUse = bUseEquippedInventory;
+    Value = Character.EquippedInventory;
+    VariableName = &EquippedInventoryVariableName;
+    Version = LatestEquippedInventorySchemaVersion;
+    MarkDirty = [this]() { MarkEquippedInventoryDirty(); };
+  } else if (Section == TEXT("nonequippedInventory")) {
+    bUse = bUseNonequippedInventory;
+    Value = Character.NonequippedInventory;
+    VariableName = &NonequippedInventoryVariableName;
+    Version = LatestNonequippedInventorySchemaVersion;
+    MarkDirty = [this]() { MarkNonequippedInventoryDirty(); };
+  } else if (Section == TEXT("progress")) {
+    bUse = bUseProgress;
+    Value = Character.Progress;
+    VariableName = &ProgressVariableName;
+    Version = LatestProgressSchemaVersion;
+    MarkDirty = [this]() { MarkProgressDirty(); };
+  } else if (Section == TEXT("data")) {
+    bUse = bUseData;
+    Value = Character.Data;
+    VariableName = &DataVariableName;
+    Version = LatestDataSchemaVersion;
+    MarkDirty = [this]() { MarkDataDirty(); };
+  }
+
+  if (!bUse || VariableName == nullptr) {
+    return false;
+  }
+
+  bool bErrored = false;
+  URedwoodCommonGameSubsystem::DeserializeBackendData(
+    bStoreDataInActor ? (UObject *)Pawn : (UObject *)this,
+    Value,
+    **VariableName,
+    Version,
+    bErrored
+  );
+  if (bErrored) {
+    return false;
+  }
+
+  // Saved with the op's acknowledgement.
+  MarkDirty();
+  return true;
+}

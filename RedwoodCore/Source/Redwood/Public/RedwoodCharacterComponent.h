@@ -246,6 +246,12 @@ public:
     MarkAbilitySystemDirty();
   }
 
+  // Loads one column ("metadata", "data", ...) of the player state's
+  // character data into this component again, after a character op changed
+  // it, and marks it dirty. Returns false when this component doesn't use
+  // the column, or loading it failed.
+  bool ReloadCharacterColumn(const FString &Section);
+
   void ClearDirtyFlags() {
     bPlayerDataDirty = false;
     bCharacterCreatorDataDirty = false;

@@ -616,6 +616,8 @@ void URedwoodGameModeComponent::RunSidecarPlayerAuth(
           // already-tracked parties so this player's PartyId is synced.
           if (IsValid(ServerSubsystem)) {
             ServerSubsystem->UpdatePlayerStateComponentPartyIds();
+            // Changes queued while the character was away.
+            ServerSubsystem->ClaimCharacterOps(PlayerController->PlayerState);
           }
 
           if (PlayerStateComponent->bRanPostLogin) {
