@@ -969,7 +969,8 @@ void URedwoodServerGameSubsystem::FlushSync() {
       bSyncMovement = true;
     } else {
       if (SyncItemComponent->MovementSyncIntervalSeconds > 0) {
-        if (CurrentTime - SyncItemComponent->GetLastMovementSyncTime() <=
+        // sync once the interval has passed since the last movement sync
+        if (CurrentTime - SyncItemComponent->GetLastMovementSyncTime() >=
             SyncItemComponent->MovementSyncIntervalSeconds) {
           bSyncMovement = true;
         }
