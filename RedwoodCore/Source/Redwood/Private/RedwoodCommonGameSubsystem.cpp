@@ -8,6 +8,7 @@
 
 #include "SIOJConvert.h"
 #include "SIOJsonObject.h"
+#include "UObject/StructOnScope.h"
 
 void URedwoodCommonGameSubsystem::Initialize(
   FSubsystemCollectionBase &Collection
@@ -726,8 +727,11 @@ bool URedwoodCommonGameSubsystem::DeserializeBackendData(
           return false;
         }
 
-        void *StructPtr = FMemory::Malloc(StructDefinition->GetStructureSize());
-        StructDefinition->InitializeStruct(StructPtr);
+        // Allocated, initialized, and destroyed by the scope, so the struct's
+        // strings and arrays are constructed and freed properly on every path.
+        UScriptStruct *ScriptStruct = StructProp->Struct;
+        FStructOnScope StructData(ScriptStruct);
+        void *StructPtr = StructData.GetStructMemory();
 
         if (SchemaVersion == -1) {
           bDirty = true;
@@ -782,9 +786,25 @@ bool URedwoodCommonGameSubsystem::DeserializeBackendData(
                 );
 
               if (MigrationFunction) {
-                // Ensure the function is valid and has the correct signature
-                if (!MigrationFunction->IsValidLowLevel() || MigrationFunction->NumParms != 3 || !MigrationFunction->ReturnValueOffset)
-                  {
+                // Expected signature: (Struct Data, USIOJsonObject* Json) ->
+                // Struct, where every Struct is this variable's struct type.
+                FStructProperty *FunctionStructProp =
+                  CastField<FStructProperty>(MigrationFunction->PropertyLink);
+                FObjectProperty *FunctionObjectProp = FunctionStructProp
+                  ? CastField<FObjectProperty>(
+                      FunctionStructProp->PropertyLinkNext
+                    )
+                  : nullptr;
+                FStructProperty *ReturnProp = CastField<FStructProperty>(
+                  MigrationFunction->GetReturnProperty()
+                );
+
+                if (!MigrationFunction->IsValidLowLevel() ||
+                    MigrationFunction->NumParms != 3 ||
+                    !FunctionStructProp ||
+                    FunctionStructProp->Struct != ScriptStruct ||
+                    !FunctionObjectProp ||
+                    !ReturnProp || ReturnProp->Struct != ScriptStruct) {
                   UE_LOG(
                     LogRedwood,
                     Error,
@@ -797,46 +817,29 @@ bool URedwoodCommonGameSubsystem::DeserializeBackendData(
 
                   break;
                 } else {
-                  // Allocate memory for the parameters
-                  void *Params = FMemory::Malloc(MigrationFunction->ParmsSize);
-                  FMemory::Memzero(Params, MigrationFunction->ParmsSize);
+                  // Initialized and destroyed by the scope, like the struct.
+                  FStructOnScope Params(MigrationFunction);
+                  uint8 *ParamsMemory = Params.GetStructMemory();
 
-                  FProperty *FunctionStructProp =
-                    MigrationFunction->PropertyLink;
-                  FProperty *FunctionObjectProp =
-                    FunctionStructProp->PropertyLinkNext;
-
-                  // Set the input parameters
-                  void *StructParam =
-                    FunctionStructProp->ContainerPtrToValuePtr<void *>(Params);
-                  FMemory::Memcpy(
-                    StructParam, StructPtr, StructDefinition->GetStructureSize()
+                  ScriptStruct->CopyScriptStruct(
+                    FunctionStructProp->ContainerPtrToValuePtr<void>(
+                      ParamsMemory
+                    ),
+                    StructPtr
+                  );
+                  FunctionObjectProp->SetObjectPropertyValue(
+                    FunctionObjectProp->ContainerPtrToValuePtr<void>(
+                      ParamsMemory
+                    ),
+                    SIOJsonObject
                   );
 
-                  // ObjectParam is a pointer to a USIOJsonObject pointer
-                  USIOJsonObject **ObjectParam =
-                    FunctionObjectProp
-                      ->ContainerPtrToValuePtr<USIOJsonObject *>(Params);
-                  *ObjectParam = SIOJsonObject;
+                  TargetObject->ProcessEvent(MigrationFunction, ParamsMemory);
 
-                  // Call the function
-                  TargetObject->ProcessEvent(MigrationFunction, Params);
-
-                  // Retrieve the return value
-                  void *ReturnValue =
-                    (void
-                       *)((SIZE_T)Params + MigrationFunction->ReturnValueOffset);
-
-                  // Copy the return value
-                  FMemory::Free(StructPtr);
-                  StructPtr =
-                    FMemory::Malloc(StructDefinition->GetStructureSize());
-                  FMemory::Memcpy(
-                    StructPtr, ReturnValue, StructDefinition->GetStructureSize()
+                  ScriptStruct->CopyScriptStruct(
+                    StructPtr,
+                    ReturnProp->ContainerPtrToValuePtr<void>(ParamsMemory)
                   );
-
-                  // Clean up
-                  FMemory::Free(Params);
                 }
               }
 
@@ -849,8 +852,6 @@ bool URedwoodCommonGameSubsystem::DeserializeBackendData(
                 StructPtr
               );
             }
-
-            FMemory::Free(StructPtr);
           } else {
             UE_LOG(
               LogRedwood,
