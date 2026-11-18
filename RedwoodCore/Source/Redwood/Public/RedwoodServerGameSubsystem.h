@@ -119,6 +119,10 @@ public:
   // Marks a character's columns dirty again after a save the backend
   // didn't accept, so the next flush sends them.
   static void MarkCharacterSaveForRetry(APlayerState *PlayerState);
+
+  // Disconnects a player whose save was refused as stale, if the player
+  // still has the hold the save was made under.
+  static void KickLostCharacter(APlayerState *PlayerState, int32 SentEpoch);
   void FlushZoneData();
 
   void InitialDataLoad(FRedwoodDelegate OnComplete);

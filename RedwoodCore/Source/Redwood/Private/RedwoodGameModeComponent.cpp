@@ -182,6 +182,11 @@ void URedwoodGameModeComponent::OnGameModeLogout(
         JsonObject->SetStringField(
           TEXT("characterId"), PlayerStateComponent->RedwoodCharacter.Id
         );
+        if (PlayerStateComponent->RedwoodHolderEpoch > 0) {
+          JsonObject->SetNumberField(
+            TEXT("holderEpoch"), PlayerStateComponent->RedwoodHolderEpoch
+          );
+        }
         Sidecar->Emit(
           TEXT("realm:servers:player-left:game-server-to-sidecar"), JsonObject
         );
@@ -600,6 +605,9 @@ void URedwoodGameModeComponent::RunSidecarPlayerAuth(
           PlayerStateComponent->SetRedwoodCharacter(
             URedwoodCommonGameSubsystem::ParseCharacter(Character)
           );
+          int32 HolderEpoch = 0;
+          MessageStruct->TryGetNumberField(TEXT("holderEpoch"), HolderEpoch);
+          PlayerStateComponent->RedwoodHolderEpoch = HolderEpoch;
           PlayerStateComponent->SetServerReady();
 
           // The realm backend pushes party data to this server when the

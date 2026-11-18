@@ -31,6 +31,11 @@ public:
   UPROPERTY(BlueprintReadWrite, Category = "Redwood")
   FRedwoodCharacterBackend RedwoodCharacter;
 
+  // This server's hold on the character, from the player auth response; sent
+  // with every save and with player-left. 0 when the backend didn't provide
+  // one (older backends). NOT AVAILABLE ON CLIENTS
+  int32 RedwoodHolderEpoch = 0;
+
   UFUNCTION(BlueprintCallable, BlueprintAuthorityOnly, Category = "Redwood")
   void MarkCharacterDataDirty() {
     bCharacterDataDirty = true;

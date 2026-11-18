@@ -793,6 +793,16 @@ void URedwoodServerGameSubsystem::TravelPlayerToZoneTransform(
     *InZoneName
   );
 
+  // Save everything before asking for the transfer: once the destination
+  // server holds the character, saves from this server are refused, so the
+  // save at logout would be too late. The sidecar relays the transfer only
+  // after this save is answered.
+  {
+    TArray<APlayerState *> TransferFlushArray;
+    TransferFlushArray.Add(PlayerController->PlayerState);
+    FlushPlayerCharacterData(TransferFlushArray, true);
+  }
+
   Sidecar->Emit(
     TEXT("realm:servers:transfer-zone:game-server-to-sidecar"),
     Payload,
@@ -901,6 +911,16 @@ void URedwoodServerGameSubsystem::TravelPlayerToZoneSpawnName(
     *PlayerId,
     *InZoneName
   );
+
+  // Save everything before asking for the transfer: once the destination
+  // server holds the character, saves from this server are refused, so the
+  // save at logout would be too late. The sidecar relays the transfer only
+  // after this save is answered.
+  {
+    TArray<APlayerState *> TransferFlushArray;
+    TransferFlushArray.Add(PlayerController->PlayerState);
+    FlushPlayerCharacterData(TransferFlushArray, true);
+  }
 
   Sidecar->Emit(
     TEXT("realm:servers:transfer-zone:game-server-to-sidecar"),
@@ -1093,6 +1113,8 @@ void URedwoodServerGameSubsystem::FlushPlayerCharacterData(
   TArray<TSharedPtr<FJsonValue>> CharactersArray;
   // Who is in this save, to mark them dirty again if it fails.
   TMap<FString, TWeakObjectPtr<APlayerState>> SentPlayerStates;
+  // The hold each save was made under, to tell a lost hold from a newer one.
+  TMap<FString, int32> SentEpochs;
   for (TObjectPtr<APlayerState> PlayerState : PlayerArray) {
     TSharedPtr<FJsonObject> CharacterObject =
       CreatePlayerCharacterDataObject(PlayerState, bForce);
@@ -1101,9 +1123,12 @@ void URedwoodServerGameSubsystem::FlushPlayerCharacterData(
       TSharedPtr<FJsonValueObject> Value =
         MakeShareable(new FJsonValueObject(CharacterObject));
       CharactersArray.Add(Value);
-      SentPlayerStates.Add(
-        CharacterObject->GetStringField(TEXT("characterId")), PlayerState.Get()
-      );
+      const FString SentCharacterId =
+        CharacterObject->GetStringField(TEXT("characterId"));
+      SentPlayerStates.Add(SentCharacterId, PlayerState.Get());
+      int32 SentEpoch = 0;
+      CharacterObject->TryGetNumberField(TEXT("holderEpoch"), SentEpoch);
+      SentEpochs.Add(SentCharacterId, SentEpoch);
 
       if (!bUseBackend) {
         // save to disk
@@ -1122,7 +1147,7 @@ void URedwoodServerGameSubsystem::FlushPlayerCharacterData(
     Sidecar->Emit(
       TEXT("realm:characters:set:server"),
       Payload,
-      [SentPlayerStates](auto Response) {
+      [SentPlayerStates, SentEpochs](auto Response) {
         TSharedPtr<FJsonObject> MessageStruct =
           Response.Num() > 0 && Response[0].IsValid()
           ? Response[0]->AsObject()
@@ -1164,7 +1189,63 @@ void URedwoodServerGameSubsystem::FlushPlayerCharacterData(
             );
           }
         }
+
+        // Characters this server no longer holds (they joined another
+        // server, or this one again, or were released). Nothing this server
+        // has for them can be saved any more, so disconnect them.
+        const TArray<TSharedPtr<FJsonValue>> *Stale = nullptr;
+        if (MessageStruct->TryGetArrayField(TEXT("staleCharacterIds"), Stale)) {
+          for (const TSharedPtr<FJsonValue> &Id : *Stale) {
+            const TWeakObjectPtr<APlayerState> *Sent =
+              SentPlayerStates.Find(Id->AsString());
+            KickLostCharacter(
+              Sent ? Sent->Get() : nullptr, SentEpochs.FindRef(Id->AsString())
+            );
+          }
+        }
       }
+    );
+  }
+}
+
+void URedwoodServerGameSubsystem::KickLostCharacter(
+  APlayerState *PlayerState, int32 SentEpoch
+) {
+  if (!IsValid(PlayerState)) {
+    return;
+  }
+
+  URedwoodPlayerStateComponent *PlayerStateComponent =
+    PlayerState->FindComponentByClass<URedwoodPlayerStateComponent>();
+  // Only the hold the save was made under; a newer one is still valid. A
+  // transferring player loses the hold to the destination server by design,
+  // and kicking them could interrupt their travel.
+  if (
+    !IsValid(PlayerStateComponent) ||
+    PlayerStateComponent->RedwoodHolderEpoch != SentEpoch ||
+    PlayerStateComponent->bTransferring
+  ) {
+    return;
+  }
+
+  UE_LOG(
+    LogRedwood,
+    Warning,
+    TEXT("This server no longer holds character %s; disconnecting the player"),
+    *PlayerStateComponent->RedwoodCharacter.Id
+  );
+
+  APlayerController *PlayerController =
+    Cast<APlayerController>(PlayerState->GetOwningController());
+  UWorld *World = PlayerState->GetWorld();
+  AGameModeBase *GameMode = IsValid(World) ? World->GetAuthGameMode() : nullptr;
+  if (
+    IsValid(PlayerController) && IsValid(GameMode) &&
+    IsValid(GameMode->GameSession)
+  ) {
+    GameMode->GameSession->KickPlayer(
+      PlayerController,
+      FText::FromString(TEXT("Your character is no longer on this server"))
     );
   }
 }
@@ -1266,6 +1347,11 @@ URedwoodServerGameSubsystem::CreatePlayerCharacterDataObject(
     CharacterObject->SetStringField(
       TEXT("characterId"), *PlayerStateComponent->RedwoodCharacter.Id
     );
+    if (PlayerStateComponent->RedwoodHolderEpoch > 0) {
+      CharacterObject->SetNumberField(
+        TEXT("holderEpoch"), PlayerStateComponent->RedwoodHolderEpoch
+      );
+    }
 
     if (!PlayerStateComponent->bTransferring && Pawn) {
       APlayerController *PlayerController =
