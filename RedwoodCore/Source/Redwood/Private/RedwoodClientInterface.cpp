@@ -3637,6 +3637,7 @@ void URedwoodClientInterface::GetDirectorGlobalData(
 
   Director->Emit(
     TEXT("director:global-data:get:latest"),
+    Payload,
     [this, OnOutput](auto Response) {
       TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
       FString Error = MessageObject->GetStringField(TEXT("error"));
@@ -3649,7 +3650,8 @@ void URedwoodClientInterface::GetDirectorGlobalData(
         return;
       }
 
-      Output.Id = MessageObject->GetNumberField(TEXT("id"));
+      // null when no version has been published yet
+      MessageObject->TryGetNumberField(TEXT("id"), Output.Id);
 
       const TSharedPtr<FJsonObject> *DataObj;
       if (MessageObject->TryGetObjectField(TEXT("data"), DataObj)) {
@@ -3677,6 +3679,7 @@ void URedwoodClientInterface::GetRealmGlobalData(
 
   Realm->Emit(
     TEXT("realm:global-data:get:latest"),
+    Payload,
     [this, OnOutput](auto Response) {
       TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
       FString Error = MessageObject->GetStringField(TEXT("error"));
@@ -3689,7 +3692,8 @@ void URedwoodClientInterface::GetRealmGlobalData(
         return;
       }
 
-      Output.Id = MessageObject->GetNumberField(TEXT("id"));
+      // null when no version has been published yet
+      MessageObject->TryGetNumberField(TEXT("id"), Output.Id);
 
       const TSharedPtr<FJsonObject> *DataObj;
       if (MessageObject->TryGetObjectField(TEXT("data"), DataObj)) {
