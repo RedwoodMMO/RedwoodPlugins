@@ -15,6 +15,8 @@
 
 #include "RedwoodClientInterface.generated.h"
 
+class URedwoodClientPlugins;
+
 // This class is separated from URedwoodClientGameSubsystem
 // so that we can use it in automated tests without instantiating
 // a whole world.
@@ -48,6 +50,9 @@ public:
   TSharedPtr<FSocketIONative> GetRealmConnection() const {
     return Realm;
   }
+
+  // Calls backend plugins, and receives their events
+  URedwoodClientPlugins *GetPlugins();
 
   FRedwoodDynamicDelegate OnPingsReceived;
 
@@ -276,6 +281,10 @@ public:
   bool IsRealmConnected(FRedwoodRealm &OutRealm);
   bool IsRealmConnected();
 
+  // Connected to a realm, and through with the handshake (also after a
+  // reconnect), so that the realm answers this player's requests
+  bool IsRealmAuthenticated() const;
+
   TMap<FString, float> GetRegions();
 
   void ListCharacters(FRedwoodListCharactersOutputDelegate OnOutput);
@@ -386,6 +395,7 @@ private:
   bool bSentInitialDirectorConnectionFailureLog = false;
   bool bSentRealmConnected;
   bool bRealmDisconnected = true;
+  bool bRealmAuthenticated = false;
   bool bSentInitialRealmConnectionFailureLog = false;
   TSharedPtr<FSocketIONative> Director;
   TSharedPtr<FSocketIONative> Realm;
@@ -440,4 +450,7 @@ private:
 
   UPROPERTY()
   FRedwoodParty CurrentParty;
+
+  UPROPERTY()
+  URedwoodClientPlugins *Plugins = nullptr;
 };

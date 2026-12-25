@@ -12,6 +12,7 @@
 #include "RedwoodClientGameSubsystem.generated.h"
 
 class URedwoodClientInterface;
+class URedwoodClientPlugins;
 
 UCLASS(BlueprintType)
 class REDWOOD_API URedwoodClientGameSubsystem : public UGameInstanceSubsystem {
@@ -29,6 +30,11 @@ public:
 
   UFUNCTION(BlueprintPure, Category = "Redwood")
   bool IsDirectorConnected();
+
+  // Calls the plugins installed on the backend, and receives their events.
+  // Never null; without a backend, its calls fail with `not_connected`.
+  UFUNCTION(BlueprintPure, Category = "Redwood")
+  URedwoodClientPlugins *GetPlugins();
 
   UPROPERTY(BlueprintAssignable, Category = "Redwood")
   FRedwoodDynamicDelegate OnPingsReceived;
@@ -404,6 +410,10 @@ public:
 private:
   UPROPERTY()
   URedwoodClientInterface *ClientInterface;
+
+  // Stands in when there is no backend
+  UPROPERTY()
+  URedwoodClientPlugins *OfflinePlugins = nullptr;
 
   UFUNCTION()
   void HandlePingsReceived();

@@ -1,6 +1,7 @@
 // Copyright Incanta Games. All Rights Reserved.
 
 #include "RedwoodClientInterface.h"
+#include "Plugins/RedwoodClientPlugins.h"
 #include "RedwoodClientGameSubsystem.h"
 #include "RedwoodCommonGameSubsystem.h"
 #include "RedwoodGameplayTags.h"
@@ -44,6 +45,10 @@ static FString GetDirectorOriginAsHttp() {
 } // namespace
 
 void URedwoodClientInterface::Deinitialize() {
+  if (Plugins) {
+    Plugins->Shutdown();
+  }
+
   if (Director.IsValid()) {
     Director->ClearAllCallbacks();
     Director->Disconnect();
@@ -57,6 +62,14 @@ void URedwoodClientInterface::Deinitialize() {
     ISocketIOClientModule::Get().ReleaseNativePointer(Realm);
     Realm = nullptr;
   }
+}
+
+URedwoodClientPlugins *URedwoodClientInterface::GetPlugins() {
+  if (!Plugins) {
+    Plugins = NewObject<URedwoodClientPlugins>(this);
+    Plugins->Initialize(this);
+  }
+  return Plugins;
 }
 
 void URedwoodClientInterface::Tick(float DeltaTime) {
@@ -74,6 +87,8 @@ void URedwoodClientInterface::InitializeDirectorConnection(
     false, GetDefault<URedwoodSettings>()->bVerifyTLSCertificate
   );
   bSentDirectorConnected = false;
+
+  GetPlugins()->BindEvents(Director, ERedwoodPluginHost::Director);
 
   Director->OnEvent(
     TEXT("player:account-verified"),
@@ -119,6 +134,7 @@ void URedwoodClientInterface::InitializeDirectorConnection(
         ),
         *Uri
       );
+      GetPlugins()->HandleConnectionLost(ERedwoodPluginHost::Director);
       OnDirectorConnectionLost.Broadcast();
     }
   };
@@ -375,6 +391,7 @@ void URedwoodClientInterface::Logout() {
       Realm->Emit(TEXT("realm:auth:player:logout"), Payload);
       Realm->Disconnect();
     }
+    bRealmAuthenticated = false;
 
     PlayerId = TEXT("");
     AuthToken = TEXT("");
@@ -2212,6 +2229,8 @@ void URedwoodClientInterface::InitiateRealmHandshake(
   }
 
   CurrentRealm = FRedwoodRealm();
+  bRealmAuthenticated = false;
+  GetPlugins()->HandleConnectionLost(ERedwoodPluginHost::Realm);
 
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
@@ -2263,6 +2282,8 @@ void URedwoodClientInterface::InitiateRealmHandshake(
             ),
             *InRealm.Uri
           );
+          bRealmAuthenticated = false;
+          GetPlugins()->HandleConnectionLost(ERedwoodPluginHost::Realm);
           OnRealmConnectionLost.Broadcast();
         }
       };
@@ -2378,6 +2399,8 @@ void URedwoodClientInterface::FinalizeRealmHandshake(
       TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
       FString Error = MessageObject->GetStringField(TEXT("error"));
 
+      bRealmAuthenticated = Error.IsEmpty();
+
       FRedwoodSocketConnected Output;
       Output.Error = Error;
       OnRealmConnected.ExecuteIfBound(Output);
@@ -2386,6 +2409,8 @@ void URedwoodClientInterface::FinalizeRealmHandshake(
 }
 
 void URedwoodClientInterface::BindRealmEvents() {
+  GetPlugins()->BindEvents(Realm, ERedwoodPluginHost::Realm);
+
   Realm->OnEvent(
     TEXT("realm:regions"),
     [this](const FString &Event, const TSharedPtr<FJsonValue> &Message) {
@@ -2505,6 +2530,10 @@ bool URedwoodClientInterface::IsRealmConnected(FRedwoodRealm &OutRealm) {
     OutRealm = CurrentRealm;
   }
   return bIsConnected;
+}
+
+bool URedwoodClientInterface::IsRealmAuthenticated() const {
+  return Realm.IsValid() && Realm->bIsConnected && bRealmAuthenticated;
 }
 
 bool URedwoodClientInterface::IsRealmConnected() {

@@ -15,6 +15,7 @@
 #include "RedwoodTypesPersistentItems.h"
 #include "RedwoodTypesPlayers.h"
 #include "RedwoodTypesPlayersGuilds.h"
+#include "RedwoodTypesPlugins.h"
 #include "RedwoodTypesRealms.h"
 #include "RedwoodTypesRegions.h"
 #include "RedwoodTypesServers.h"

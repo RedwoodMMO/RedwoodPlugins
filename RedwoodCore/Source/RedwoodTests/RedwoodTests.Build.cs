@@ -27,9 +27,11 @@ public class RedwoodTests : ModuleRules {
         "CoreUObject",
         "Engine",
         "UnrealEd",
+        "BlueprintGraph",
         "Redwood",
         "Json",
         "SIOJson",
+        "SocketIOClient",
       }
     );
 

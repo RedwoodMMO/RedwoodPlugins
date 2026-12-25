@@ -1,6 +1,7 @@
 // Copyright Incanta Games. All Rights Reserved.
 
 #include "RedwoodClientGameSubsystem.h"
+#include "Plugins/RedwoodClientPlugins.h"
 #include "RedwoodClientInterface.h"
 #include "RedwoodCommonGameSubsystem.h"
 #include "RedwoodGameStateComponent.h"
@@ -73,6 +74,16 @@ void URedwoodClientGameSubsystem::Deinitialize() {
   if (ClientInterface) {
     ClientInterface->Deinitialize();
   }
+}
+
+URedwoodClientPlugins *URedwoodClientGameSubsystem::GetPlugins() {
+  if (ClientInterface) {
+    return ClientInterface->GetPlugins();
+  }
+  if (!OfflinePlugins) {
+    OfflinePlugins = NewObject<URedwoodClientPlugins>(this);
+  }
+  return OfflinePlugins;
 }
 
 void URedwoodClientGameSubsystem::HandleOnWorldAdded(
