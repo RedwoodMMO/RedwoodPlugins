@@ -13,6 +13,7 @@
 
 class URedwoodClientInterface;
 class URedwoodClientPlugins;
+class URedwoodClientSagas;
 
 UCLASS(BlueprintType)
 class REDWOOD_API URedwoodClientGameSubsystem : public UGameInstanceSubsystem {
@@ -35,6 +36,10 @@ public:
   // Never null; without a backend, its calls fail with `not_connected`.
   UFUNCTION(BlueprintPure, Category = "Redwood")
   URedwoodClientPlugins *GetPlugins();
+
+  // Follows purchases and other sagas until they settle. Never null.
+  UFUNCTION(BlueprintPure, Category = "Redwood")
+  URedwoodClientSagas *GetSagas();
 
   UPROPERTY(BlueprintAssignable, Category = "Redwood")
   FRedwoodDynamicDelegate OnPingsReceived;
@@ -414,6 +419,9 @@ private:
   // Stands in when there is no backend
   UPROPERTY()
   URedwoodClientPlugins *OfflinePlugins = nullptr;
+
+  UPROPERTY()
+  URedwoodClientSagas *OfflineSagas = nullptr;
 
   UFUNCTION()
   void HandlePingsReceived();

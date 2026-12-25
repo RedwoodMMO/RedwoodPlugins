@@ -7,6 +7,8 @@
 
 #include "SIOJsonValue.h"
 
+#include "Types/RedwoodTypesSagas.h"
+
 #include "RedwoodTypesPlugins.generated.h"
 
 // Which side of a plugin a player's client calls, or an event came from.
@@ -75,6 +77,10 @@ struct REDWOOD_API FRedwoodPluginResult {
   // What the plugin returned, or the details it gave with an error. Null when
   // it gave nothing.
   TSharedPtr<FJsonValue> Value;
+
+  // The saga in the answer, for a method that started one. It is followed
+  // already (see URedwoodClientSagas).
+  TOptional<FRedwoodSaga> Saga;
 
   static FRedwoodPluginResult Failure(
     const FString &InErrorCode, const FString &InError

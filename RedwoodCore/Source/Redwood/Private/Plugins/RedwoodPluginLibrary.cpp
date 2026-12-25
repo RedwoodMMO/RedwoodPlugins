@@ -18,6 +18,22 @@ bool URedwoodPluginLibrary::PluginResultToStruct(
   return false;
 }
 
+bool URedwoodPluginLibrary::GetSagaFromPluginResult(
+  USIOJsonValue *Value, FRedwoodSaga &Saga
+) {
+  return IsValid(Value) && FRedwoodSaga::FromJson(Value->GetRootValue(), Saga);
+}
+
+USIOJsonValue *URedwoodPluginLibrary::GetSagaOutput(const FRedwoodSaga &Saga) {
+  USIOJsonValue *Value = NewObject<USIOJsonValue>();
+  TSharedPtr<FJsonValue> Output = Saga.Output;
+  if (!Output.IsValid()) {
+    Output = MakeShared<FJsonValueNull>();
+  }
+  Value->SetRootValue(Output);
+  return Value;
+}
+
 DEFINE_FUNCTION(URedwoodPluginLibrary::execStructToPluginPayload) {
   Stack.MostRecentProperty = nullptr;
   Stack.MostRecentPropertyAddress = nullptr;

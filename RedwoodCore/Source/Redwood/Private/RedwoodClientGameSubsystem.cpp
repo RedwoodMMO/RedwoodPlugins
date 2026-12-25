@@ -2,6 +2,7 @@
 
 #include "RedwoodClientGameSubsystem.h"
 #include "Plugins/RedwoodClientPlugins.h"
+#include "Plugins/RedwoodClientSagas.h"
 #include "RedwoodClientInterface.h"
 #include "RedwoodCommonGameSubsystem.h"
 #include "RedwoodGameStateComponent.h"
@@ -84,6 +85,16 @@ URedwoodClientPlugins *URedwoodClientGameSubsystem::GetPlugins() {
     OfflinePlugins = NewObject<URedwoodClientPlugins>(this);
   }
   return OfflinePlugins;
+}
+
+URedwoodClientSagas *URedwoodClientGameSubsystem::GetSagas() {
+  if (ClientInterface) {
+    return ClientInterface->GetSagas();
+  }
+  if (!OfflineSagas) {
+    OfflineSagas = NewObject<URedwoodClientSagas>(this);
+  }
+  return OfflineSagas;
 }
 
 void URedwoodClientGameSubsystem::HandleOnWorldAdded(

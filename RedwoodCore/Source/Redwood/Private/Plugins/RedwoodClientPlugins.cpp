@@ -1,6 +1,7 @@
 // Copyright Incanta Games. All Rights Reserved.
 
 #include "Plugins/RedwoodClientPlugins.h"
+#include "Plugins/RedwoodClientSagas.h"
 #include "RedwoodClientInterface.h"
 #include "RedwoodModule.h"
 
@@ -22,6 +23,7 @@ void URedwoodClientPlugins::Shutdown() {
   }
   Client = nullptr;
   Pending.Reset();
+  Held.Reset();
   Listeners.Reset();
 }
 
@@ -53,6 +55,8 @@ void URedwoodClientPlugins::Request(
   const TSharedPtr<FJsonObject> &Message,
   ERedwoodPluginHost Host,
   float TimeoutSeconds,
+  const TCHAR *ResultField,
+  TFunction<void(FRedwoodPluginResult &)> OnAnswer,
   FRedwoodPendingRequests::FCallback Callback
 ) {
   const TSharedPtr<FSocketIONative> Socket = GetReadySocket(Host);
@@ -70,38 +74,58 @@ void URedwoodClientPlugins::Request(
     Host, FPlatformTime::Seconds() + TimeoutSeconds, MoveTemp(Callback)
   );
   TWeakObjectPtr<URedwoodClientPlugins> WeakThis(this);
-  Socket->Emit(
-    Event,
-    Message,
-    [WeakThis, Id](const TArray<TSharedPtr<FJsonValue>> &Response) {
-      URedwoodClientPlugins *This = WeakThis.Get();
-      if (!This) {
-        return;
-      }
-      const TSharedPtr<FJsonObject> *Object = nullptr;
-      FRedwoodPluginResult Result;
-      if (Response.Num() > 0 && Response[0].IsValid() &&
-          Response[0]->TryGetObject(Object) && Object) {
-        (*Object)->TryGetStringField(TEXT("error"), Result.Error);
-        (*Object)->TryGetStringField(TEXT("errorCode"), Result.ErrorCode);
-        Result.bSuccess = Result.Error.IsEmpty() && Result.ErrorCode.IsEmpty();
-        // `plugin:list` answers with `plugins` instead.
-        Result.Value = (*Object)->TryGetField(TEXT("result"));
-        if (!Result.Value.IsValid()) {
-          Result.Value = (*Object)->TryGetField(TEXT("plugins"));
-        }
-        if (Result.Value.IsValid() && Result.Value->IsNull()) {
-          Result.Value = nullptr;
-        }
-      } else {
-        Result = FRedwoodPluginResult::Failure(
-          RedwoodPluginErrors::InvalidResponse,
-          TEXT("The backend's answer isn't one to a plugin call")
-        );
-      }
-      This->Pending.Answer(Id, Result);
+  auto OnResponse = [WeakThis,
+                     Id,
+                     PlayerId = Client->GetPlayerId(),
+                     ResultField = FString(ResultField),
+                     OnAnswer = MoveTemp(OnAnswer
+                     )](const TArray<TSharedPtr<FJsonValue>> &Response) {
+    URedwoodClientPlugins *This = WeakThis.Get();
+    if (!This) {
+      return;
     }
-  );
+    const TSharedPtr<FJsonObject> *Object = nullptr;
+    FRedwoodPluginResult Result;
+    if (Response.Num() > 0 && Response[0].IsValid() &&
+        Response[0]->TryGetObject(Object) && Object) {
+      (*Object)->TryGetStringField(TEXT("error"), Result.Error);
+      (*Object)->TryGetStringField(TEXT("errorCode"), Result.ErrorCode);
+      Result.bSuccess = Result.Error.IsEmpty() && Result.ErrorCode.IsEmpty();
+      Result.Value = (*Object)->TryGetField(ResultField);
+      if (Result.Value.IsValid() && Result.Value->IsNull()) {
+        Result.Value = nullptr;
+      }
+    } else {
+      Result = FRedwoodPluginResult::Failure(
+        RedwoodPluginErrors::InvalidResponse,
+        TEXT("The backend's answer isn't one to a plugin call")
+      );
+    }
+    URedwoodClientInterface *Interface = This->Client.Get();
+    if (OnAnswer && Interface && Interface->GetPlayerId() == PlayerId) {
+      OnAnswer(Result);
+    }
+    This->Pending.Answer(Id, Result);
+  };
+
+  if (Host == ERedwoodPluginHost::Realm && Client->IsSelectingCharacter()) {
+    Held.Add({Id, [Socket, Event = FString(Event), Message, OnResponse]() {
+                Socket->Emit(Event, Message, OnResponse);
+              }});
+    return;
+  }
+  Socket->Emit(Event, Message, OnResponse);
+}
+
+void URedwoodClientPlugins::HandleCharacterSelected() {
+  const TArray<FHeldRequest> Requests = MoveTemp(Held);
+  Held.Reset();
+  for (const FHeldRequest &Request : Requests) {
+    // Not the ones that ended meanwhile: the player was told they failed.
+    if (Pending.Has(Request.Id)) {
+      Request.Send();
+    }
+  }
 }
 
 void URedwoodClientPlugins::Call(
@@ -125,6 +149,14 @@ void URedwoodClientPlugins::Call(
     Message,
     Options.Host,
     Options.TimeoutSeconds,
+    TEXT("result"),
+    [WeakClient = Client](FRedwoodPluginResult &Result) {
+      FRedwoodSaga Saga;
+      if (Result.bSuccess && FRedwoodSaga::FromJson(Result.Value, Saga)) {
+        Result.Saga = Saga;
+        WeakClient->GetSagas()->Track(Saga);
+      }
+    },
     [OnOutput](const FRedwoodPluginResult &Result) {
       OnOutput.ExecuteIfBound(Result);
     }
@@ -139,6 +171,8 @@ void URedwoodClientPlugins::List(
     MakeShared<FJsonObject>(),
     Host,
     FRedwoodPluginCallOptions().TimeoutSeconds,
+    TEXT("plugins"),
+    nullptr,
     [OnOutput](const FRedwoodPluginResult &Result) {
       TArray<FRedwoodPluginSummary> Plugins;
       const TArray<TSharedPtr<FJsonValue>> *Values = nullptr;
@@ -226,6 +260,9 @@ void URedwoodClientPlugins::HandleEvent(
 }
 
 void URedwoodClientPlugins::HandleConnectionLost(ERedwoodPluginHost Host) {
+  if (Host == ERedwoodPluginHost::Realm) {
+    Held.Reset();
+  }
   Pending.ConnectionLost(Host);
 }
 

@@ -33,6 +33,11 @@ public:
   // Forgets every request without telling anyone (for shutting down).
   void Reset();
 
+  // Whether the request is still waiting.
+  bool Has(uint64 Id) const {
+    return Pending.Contains(Id);
+  }
+
   bool HasAny(ERedwoodPluginHost Host) const;
 
 private:

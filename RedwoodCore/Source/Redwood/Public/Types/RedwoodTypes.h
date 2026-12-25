@@ -18,6 +18,7 @@
 #include "RedwoodTypesPlugins.h"
 #include "RedwoodTypesRealms.h"
 #include "RedwoodTypesRegions.h"
+#include "RedwoodTypesSagas.h"
 #include "RedwoodTypesServers.h"
 #include "RedwoodTypesSync.h"
 #include "RedwoodTypesTicketing.h"

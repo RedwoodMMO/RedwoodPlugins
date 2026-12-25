@@ -82,3 +82,11 @@ struct FPluginTestPinged {
   UPROPERTY()
   FPluginTestText Echo;
 };
+
+USTRUCT()
+struct FPluginTestPurchase {
+  GENERATED_BODY()
+
+  UPROPERTY()
+  FString CosmeticId;
+};

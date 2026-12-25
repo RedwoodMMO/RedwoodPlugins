@@ -5,6 +5,8 @@
 #include "Kismet/BlueprintFunctionLibrary.h"
 #include "SIOJsonValue.h"
 
+#include "Types/RedwoodTypesSagas.h"
+
 #include "RedwoodPluginLibrary.generated.h"
 
 // Blueprint conversions between structs and what plugins send and receive. Use
@@ -38,4 +40,13 @@ public:
   )
   static bool PluginResultToStruct(USIOJsonValue *Value, int32 &Struct);
   DECLARE_FUNCTION(execPluginResultToStruct);
+
+  // The saga in a plugin's result, for a method that started one (a purchase,
+  // say). False when there is none.
+  UFUNCTION(BlueprintCallable, Category = "Redwood|Sagas")
+  static bool GetSagaFromPluginResult(USIOJsonValue *Value, FRedwoodSaga &Saga);
+
+  // What a completed saga reported; read it with Plugin Result To Struct.
+  UFUNCTION(BlueprintPure, Category = "Redwood|Sagas")
+  static USIOJsonValue *GetSagaOutput(const FRedwoodSaga &Saga);
 };

@@ -16,6 +16,7 @@
 #include "RedwoodClientInterface.generated.h"
 
 class URedwoodClientPlugins;
+class URedwoodClientSagas;
 
 // This class is separated from URedwoodClientGameSubsystem
 // so that we can use it in automated tests without instantiating
@@ -53,6 +54,9 @@ public:
 
   // Calls backend plugins, and receives their events
   URedwoodClientPlugins *GetPlugins();
+
+  // Follows purchases and other sagas until they settle
+  URedwoodClientSagas *GetSagas();
 
   FRedwoodDynamicDelegate OnPingsReceived;
 
@@ -285,6 +289,11 @@ public:
   // reconnect), so that the realm answers this player's requests
   bool IsRealmAuthenticated() const;
 
+  // The realm hasn't confirmed the selected character yet
+  bool IsSelectingCharacter() const {
+    return bSelectingCharacter;
+  }
+
   TMap<FString, float> GetRegions();
 
   void ListCharacters(FRedwoodListCharactersOutputDelegate OnOutput);
@@ -396,6 +405,8 @@ private:
   bool bSentRealmConnected;
   bool bRealmDisconnected = true;
   bool bRealmAuthenticated = false;
+  bool bSelectingCharacter = false;
+  int32 LastCharacterSelection = 0;
   bool bSentInitialRealmConnectionFailureLog = false;
   TSharedPtr<FSocketIONative> Director;
   TSharedPtr<FSocketIONative> Realm;
@@ -404,6 +415,7 @@ private:
     FRedwoodRealm InRealm, FRedwoodSocketConnectedDelegate OnRealmConnected
   );
   void BindRealmEvents();
+  void SelectCharacterOnRealm(TFunction<void()> OnSelected = nullptr);
   void FinalizeRealmHandshake(
     FString Token, FRedwoodSocketConnectedDelegate OnRealmConnected
   );
@@ -453,4 +465,7 @@ private:
 
   UPROPERTY()
   URedwoodClientPlugins *Plugins = nullptr;
+
+  UPROPERTY()
+  URedwoodClientSagas *Sagas = nullptr;
 };

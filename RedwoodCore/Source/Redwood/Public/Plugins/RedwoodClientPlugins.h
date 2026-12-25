@@ -140,10 +140,14 @@ public:
     const TSharedPtr<FSocketIONative> &Socket, ERedwoodPluginHost Host
   );
   void HandleConnectionLost(ERedwoodPluginHost Host);
+  void HandleCharacterSelected();
 
   virtual void BeginDestroy() override;
 
 private:
+  // It makes its requests here, so that they always end too.
+  friend class URedwoodClientSagas;
+
   typedef TMulticastDelegate<
     void(const TSharedPtr<FJsonValue> &, ERedwoodPluginHost)>
     FEventListeners;
@@ -175,11 +179,16 @@ private:
   // connection serves a host is decided only here and in BindEvents' callers.
   TSharedPtr<FSocketIONative> GetReadySocket(ERedwoodPluginHost Host) const;
 
+  // `ResultField` is where the answer has its value. `OnAnswer` runs for every
+  // answer to the player who asked, also one that comes too late for
+  // `Callback`.
   void Request(
     const TCHAR *Event,
     const TSharedPtr<FJsonObject> &Message,
     ERedwoodPluginHost Host,
     float TimeoutSeconds,
+    const TCHAR *ResultField,
+    TFunction<void(FRedwoodPluginResult &)> OnAnswer,
     FRedwoodPendingRequests::FCallback Callback
   );
 
@@ -193,6 +202,13 @@ private:
 
   TWeakObjectPtr<URedwoodClientInterface> Client;
   FRedwoodPendingRequests Pending;
+  // Requests to the realm that wait until it knows the selected character, so
+  // that they don't run as the one before, or as none.
+  struct FHeldRequest {
+    uint64 Id;
+    TFunction<void()> Send;
+  };
+  TArray<FHeldRequest> Held;
   // Shared, because a listener can add another while one is called.
   TMap<FString, TSharedRef<FEventListeners>> Listeners;
   // The core ticker, so that calls also end while the game is paused.

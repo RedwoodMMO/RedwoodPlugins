@@ -2,6 +2,7 @@
 
 #include "RedwoodClientInterface.h"
 #include "Plugins/RedwoodClientPlugins.h"
+#include "Plugins/RedwoodClientSagas.h"
 #include "RedwoodClientGameSubsystem.h"
 #include "RedwoodCommonGameSubsystem.h"
 #include "RedwoodGameplayTags.h"
@@ -48,6 +49,9 @@ void URedwoodClientInterface::Deinitialize() {
   if (Plugins) {
     Plugins->Shutdown();
   }
+  if (Sagas) {
+    Sagas->Shutdown();
+  }
 
   if (Director.IsValid()) {
     Director->ClearAllCallbacks();
@@ -72,6 +76,14 @@ URedwoodClientPlugins *URedwoodClientInterface::GetPlugins() {
   return Plugins;
 }
 
+URedwoodClientSagas *URedwoodClientInterface::GetSagas() {
+  if (!Sagas) {
+    Sagas = NewObject<URedwoodClientSagas>(this);
+    Sagas->Initialize(this);
+  }
+  return Sagas;
+}
+
 void URedwoodClientInterface::Tick(float DeltaTime) {
   TimerManager.Tick(DeltaTime);
 }
@@ -89,6 +101,7 @@ void URedwoodClientInterface::InitializeDirectorConnection(
   bSentDirectorConnected = false;
 
   GetPlugins()->BindEvents(Director, ERedwoodPluginHost::Director);
+  GetSagas()->BindEvents(Director);
 
   Director->OnEvent(
     TEXT("player:account-verified"),
@@ -499,6 +512,7 @@ void URedwoodClientInterface::Login(
         Update.Message = TEXT("");
 
         bAuthenticated = true;
+        GetSagas()->HandleLoggedIn(PlayerId);
 
         URedwoodSaveGame *SaveGame =
           Cast<URedwoodSaveGame>(UGameplayStatics::CreateSaveGameObject(
@@ -618,6 +632,7 @@ void URedwoodClientInterface::LoginWithDiscord(
               PlayerId = FinalMessageObject->GetStringField(TEXT("playerId"));
               AuthToken = FinalMessageObject->GetStringField(TEXT("token"));
               Nickname = FinalMessageObject->GetStringField(TEXT("nickname"));
+              GetSagas()->HandleLoggedIn(PlayerId);
 
               URedwoodSaveGame *SaveGame =
                 Cast<URedwoodSaveGame>(UGameplayStatics::CreateSaveGameObject(
@@ -738,6 +753,7 @@ void URedwoodClientInterface::LoginWithTwitch(
               PlayerId = FinalMessageObject->GetStringField(TEXT("playerId"));
               AuthToken = FinalMessageObject->GetStringField(TEXT("token"));
               Nickname = FinalMessageObject->GetStringField(TEXT("nickname"));
+              GetSagas()->HandleLoggedIn(PlayerId);
 
               URedwoodSaveGame *SaveGame =
                 Cast<URedwoodSaveGame>(UGameplayStatics::CreateSaveGameObject(
@@ -2230,6 +2246,7 @@ void URedwoodClientInterface::InitiateRealmHandshake(
 
   CurrentRealm = FRedwoodRealm();
   bRealmAuthenticated = false;
+  bSelectingCharacter = false;
   GetPlugins()->HandleConnectionLost(ERedwoodPluginHost::Realm);
 
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
@@ -2283,6 +2300,7 @@ void URedwoodClientInterface::InitiateRealmHandshake(
             *InRealm.Uri
           );
           bRealmAuthenticated = false;
+          bSelectingCharacter = false;
           GetPlugins()->HandleConnectionLost(ERedwoodPluginHost::Realm);
           OnRealmConnectionLost.Broadcast();
         }
@@ -2366,7 +2384,14 @@ void URedwoodClientInterface::BeginRealmReauthentication() {
                   "Reauthenticated connection with Realm, calling connection reestablished."
                 )
               );
-              OnRealmConnectionReestablished.Broadcast();
+              if (SelectedCharacterId.IsEmpty()) {
+                OnRealmConnectionReestablished.Broadcast();
+              } else {
+                // The realm forgot it with the old connection
+                SelectCharacterOnRealm([this]() {
+                  OnRealmConnectionReestablished.Broadcast();
+                });
+              }
             } else {
               UE_LOG(
                 LogRedwood,
@@ -2787,6 +2812,43 @@ void URedwoodClientInterface::SetCharacterData(
   );
 }
 
+void URedwoodClientInterface::SelectCharacterOnRealm(
+  TFunction<void()> OnSelected
+) {
+  const int32 Selection = ++LastCharacterSelection;
+  bSelectingCharacter = true;
+
+  TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
+  Payload->SetStringField(TEXT("playerId"), PlayerId);
+  Payload->SetStringField(TEXT("characterId"), SelectedCharacterId);
+
+  Realm->Emit(
+    TEXT("realm:characters:select"),
+    Payload,
+    [this, Selection, OnSelected](auto Response) {
+      FString Error = Response[0]->AsObject()->GetStringField(TEXT("error"));
+      if (!Error.IsEmpty()) {
+        UE_LOG(
+          LogRedwood,
+          Error,
+          TEXT("The realm refused the selected character: %s"),
+          *Error
+        );
+      }
+
+      // Another character may have been selected meanwhile
+      if (Selection == LastCharacterSelection) {
+        bSelectingCharacter = false;
+        GetPlugins()->HandleCharacterSelected();
+      }
+
+      if (OnSelected) {
+        OnSelected();
+      }
+    }
+  );
+}
+
 void URedwoodClientInterface::SetSelectedCharacter(FString CharacterId) {
   SelectedCharacterId = CharacterId;
 
@@ -2795,12 +2857,8 @@ void URedwoodClientInterface::SetSelectedCharacter(FString CharacterId) {
   // be in a party. The realm binds the connection to this character and
   // character-scoped features depend on that binding, so it has to be told
   // every time. Each connection is now guarded independently.
-  if (Realm.IsValid() && Realm->bIsConnected) {
-    TSharedPtr<FJsonObject> RealmPayload = MakeShareable(new FJsonObject);
-    RealmPayload->SetStringField(TEXT("playerId"), PlayerId);
-    RealmPayload->SetStringField(TEXT("characterId"), SelectedCharacterId);
-
-    Realm->Emit(TEXT("realm:characters:select"), RealmPayload);
+  if (IsRealmAuthenticated()) {
+    SelectCharacterOnRealm();
   }
 
   if (Director.IsValid() && Director->bIsConnected &&
