@@ -2,29 +2,44 @@
 
 #include "Plugins/RedwoodPluginsBase.h"
 #include "RedwoodModule.h"
+#include "RedwoodRequests.h"
 
 #include "Dom/JsonObject.h"
-#include "HAL/PlatformTime.h"
 #include "SocketIONative.h"
 
-void URedwoodPluginsBase::Start() {
-  TickerHandle = FTSTicker::GetCoreTicker().AddTicker(
-    FTickerDelegate::CreateUObject(this, &URedwoodPluginsBase::HandleTick)
-  );
-}
+namespace {
 
-void URedwoodPluginsBase::Stop() {
-  if (TickerHandle.IsValid()) {
-    FTSTicker::GetCoreTicker().RemoveTicker(TickerHandle);
-    TickerHandle.Reset();
+  FRedwoodPluginResult ToPluginResult(
+    const FRedwoodAnswer &Answer, const FString &ResultField
+  ) {
+    switch (Answer.Status) {
+      case ERedwoodAnswerStatus::NotSent:
+        return FRedwoodPluginResult::Failure(
+          RedwoodPluginErrors::NotConnected, Answer.Error
+        );
+      case ERedwoodAnswerStatus::Unanswered:
+        return FRedwoodPluginResult::Failure(
+          RedwoodPluginErrors::Timeout, Answer.Error
+        );
+      case ERedwoodAnswerStatus::Invalid:
+        return FRedwoodPluginResult::Failure(
+          RedwoodPluginErrors::InvalidResponse, Answer.Error
+        );
+      default:
+        break;
+    }
+    FRedwoodPluginResult Result;
+    Result.Error = Answer.Error;
+    Answer.Object->TryGetStringField(TEXT("errorCode"), Result.ErrorCode);
+    Result.bSuccess = Result.Error.IsEmpty() && Result.ErrorCode.IsEmpty();
+    Result.Value = Answer.Object->TryGetField(ResultField);
+    if (Result.Value.IsValid() && Result.Value->IsNull()) {
+      Result.Value = nullptr;
+    }
+    return Result;
   }
-  Pending.Reset();
-}
 
-void URedwoodPluginsBase::BeginDestroy() {
-  Stop();
-  Super::BeginDestroy();
-}
+} // namespace
 
 void URedwoodPluginsBase::Request(
   const TCHAR *Event,
@@ -33,56 +48,53 @@ void URedwoodPluginsBase::Request(
   float TimeoutSeconds,
   const TCHAR *ResultField,
   TFunction<void(FRedwoodPluginResult &)> OnAnswer,
-  FRedwoodPendingRequests::FCallback Callback
+  TFunction<void(const FRedwoodPluginResult &)> Callback
 ) {
+  FRedwoodRequests *Requests = GetRequests();
   const TSharedPtr<FSocketIONative> Socket = GetReadySocket(Host);
-  if (!Socket.IsValid()) {
+  if (!Requests || !Socket.IsValid()) {
     Callback(FRedwoodPluginResult::Failure(
       RedwoodPluginErrors::NotConnected, GetNotReadyReason(Host)
     ));
     return;
   }
 
-  const uint64 Id = Pending.Add(
-    Host, FPlatformTime::Seconds() + TimeoutSeconds, MoveTemp(Callback)
-  );
-  TWeakObjectPtr<URedwoodPluginsBase> WeakThis(this);
-  auto OnResponse = [WeakThis,
-                     Id,
-                     Caller = GetCaller(),
-                     ResultField = FString(ResultField),
-                     OnAnswer = MoveTemp(OnAnswer
-                     )](const TArray<TSharedPtr<FJsonValue>> &Response) {
-    URedwoodPluginsBase *This = WeakThis.Get();
-    if (!This) {
-      return;
-    }
-    const TSharedPtr<FJsonObject> *Object = nullptr;
-    FRedwoodPluginResult Result;
-    if (Response.Num() > 0 && Response[0].IsValid() &&
-        Response[0]->TryGetObject(Object) && Object) {
-      (*Object)->TryGetStringField(TEXT("error"), Result.Error);
-      (*Object)->TryGetStringField(TEXT("errorCode"), Result.ErrorCode);
-      Result.bSuccess = Result.Error.IsEmpty() && Result.ErrorCode.IsEmpty();
-      Result.Value = (*Object)->TryGetField(ResultField);
-      if (Result.Value.IsValid() && Result.Value->IsNull()) {
-        Result.Value = nullptr;
+  FRedwoodRequest Request;
+  Request.Event = Event;
+  Request.Message = Message;
+  Request.TimeoutSeconds = TimeoutSeconds;
+  Request.bHold = ShouldHold(Host);
+
+  // What `OnAnswer` made of the answer, for `Callback`
+  const TSharedRef<TOptional<FRedwoodPluginResult>> Seen =
+    MakeShared<TOptional<FRedwoodPluginResult>>();
+  if (OnAnswer) {
+    TWeakObjectPtr<URedwoodPluginsBase> WeakThis(this);
+    Request.OnAnswer = [WeakThis,
+                        Seen,
+                        Caller = GetCaller(),
+                        Field = FString(ResultField),
+                        OnAnswer =
+                          MoveTemp(OnAnswer)](const FRedwoodAnswer &Answer) {
+      const URedwoodPluginsBase *This = WeakThis.Get();
+      if (This && This->GetCaller() == Caller) {
+        FRedwoodPluginResult Result = ToPluginResult(Answer, Field);
+        OnAnswer(Result);
+        *Seen = MoveTemp(Result);
       }
-    } else {
-      Result = FRedwoodPluginResult::Failure(
-        RedwoodPluginErrors::InvalidResponse,
-        TEXT("The backend's answer isn't one to a plugin call")
+    };
+  }
+  Requests->Send(
+    Socket,
+    MoveTemp(Request),
+    [Seen,
+     Field = FString(ResultField),
+     Callback = MoveTemp(Callback)](const FRedwoodAnswer &Answer) {
+      Callback(
+        Seen->IsSet() ? Seen->GetValue() : ToPluginResult(Answer, Field)
       );
     }
-    if (OnAnswer && This->GetCaller() == Caller) {
-      OnAnswer(Result);
-    }
-    This->Pending.Answer(Id, Result);
-  };
-
-  Send(Id, Host, [Socket, Event = FString(Event), Message, OnResponse]() {
-    Socket->Emit(Event, Message, OnResponse);
-  });
+  );
 }
 
 void URedwoodPluginsBase::Call(
@@ -137,18 +149,5 @@ bool URedwoodPluginsBase::ReadEvent(
   if (!OutPayload.IsValid()) {
     OutPayload = MakeShared<FJsonValueNull>();
   }
-  return true;
-}
-
-bool URedwoodPluginsBase::HandleTick(float DeltaTime) {
-  // Not every way to lose a connection has a callback (logging out, or leaving
-  // a realm), so look as well.
-  for (const ERedwoodPluginHost Host :
-       {ERedwoodPluginHost::Director, ERedwoodPluginHost::Realm}) {
-    if (Pending.HasAny(Host) && !GetReadySocket(Host).IsValid()) {
-      Pending.ConnectionLost(Host);
-    }
-  }
-  Pending.Expire(FPlatformTime::Seconds());
   return true;
 }

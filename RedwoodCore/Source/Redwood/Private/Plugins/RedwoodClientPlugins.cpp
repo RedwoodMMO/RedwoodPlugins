@@ -9,14 +9,15 @@
 
 void URedwoodClientPlugins::Initialize(URedwoodClientInterface *InClient) {
   Client = InClient;
-  Start();
 }
 
-void URedwoodClientPlugins::Stop() {
+void URedwoodClientPlugins::Shutdown() {
   Client = nullptr;
-  Held.Reset();
   Listeners.Reset();
-  Super::Stop();
+}
+
+FRedwoodRequests *URedwoodClientPlugins::GetRequests() const {
+  return Client.IsValid() ? &Client->GetRequests() : nullptr;
 }
 
 TSharedPtr<FSocketIONative> URedwoodClientPlugins::GetReadySocket(
@@ -54,25 +55,9 @@ void URedwoodClientPlugins::HandleSaga(const FRedwoodSaga &Saga) {
   }
 }
 
-void URedwoodClientPlugins::Send(
-  uint64 Id, ERedwoodPluginHost Host, TFunction<void()> DoSend
-) {
-  if (Host == ERedwoodPluginHost::Realm && Client->IsSelectingCharacter()) {
-    Held.Add({Id, MoveTemp(DoSend)});
-  } else {
-    DoSend();
-  }
-}
-
-void URedwoodClientPlugins::HandleCharacterSelected() {
-  const TArray<FHeldRequest> Requests = MoveTemp(Held);
-  Held.Reset();
-  for (const FHeldRequest &Request : Requests) {
-    // Not the ones that ended meanwhile: the player was told they failed.
-    if (Pending.Has(Request.Id)) {
-      Request.Send();
-    }
-  }
+bool URedwoodClientPlugins::ShouldHold(ERedwoodPluginHost Host) const {
+  return Host == ERedwoodPluginHost::Realm && Client.IsValid() &&
+    Client->IsSelectingCharacter();
 }
 
 void URedwoodClientPlugins::List(
@@ -156,11 +141,4 @@ void URedwoodClientPlugins::HandleEvent(
     const TSharedRef<FEventListeners> Listening = *Found;
     Listening->Broadcast(Payload, Host);
   }
-}
-
-void URedwoodClientPlugins::HandleConnectionLost(ERedwoodPluginHost Host) {
-  if (Host == ERedwoodPluginHost::Realm) {
-    Held.Reset();
-  }
-  Pending.ConnectionLost(Host);
 }

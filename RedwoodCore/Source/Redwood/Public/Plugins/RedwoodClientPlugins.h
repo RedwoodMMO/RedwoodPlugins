@@ -82,29 +82,25 @@ public:
 
   // For URedwoodClientInterface.
   void Initialize(URedwoodClientInterface *InClient);
-  void Shutdown() {
-    Stop();
-  }
+  void Shutdown();
   void BindEvents(
     const TSharedPtr<FSocketIONative> &Socket, ERedwoodPluginHost Host
   );
-  void HandleConnectionLost(ERedwoodPluginHost Host);
-  void HandleCharacterSelected();
 
 protected:
-  virtual void Stop() override;
   virtual const TCHAR *GetCallEvent() const override {
     return TEXT("plugin:call");
   }
+  virtual FRedwoodRequests *GetRequests() const override;
   // Which connection serves a host is decided only here and in BindEvents'
   // callers.
   virtual TSharedPtr<FSocketIONative> GetReadySocket(ERedwoodPluginHost Host
   ) const override;
   virtual FString GetNotReadyReason(ERedwoodPluginHost Host) const override;
   virtual FString GetCaller() const override;
-  virtual void Send(
-    uint64 Id, ERedwoodPluginHost Host, TFunction<void()> DoSend
-  ) override;
+  // Requests to the realm wait until it knows the selected character, so that
+  // they don't run as the one before, or as none.
+  virtual bool ShouldHold(ERedwoodPluginHost Host) const override;
   virtual void HandleSaga(const FRedwoodSaga &Saga) override;
 
 private:
@@ -120,13 +116,6 @@ private:
   );
 
   TWeakObjectPtr<URedwoodClientInterface> Client;
-  // Requests to the realm that wait until it knows the selected character, so
-  // that they don't run as the one before, or as none.
-  struct FHeldRequest {
-    uint64 Id;
-    TFunction<void()> Send;
-  };
-  TArray<FHeldRequest> Held;
   // Shared, because a listener can add another while one is called.
   TMap<FString, TSharedRef<FEventListeners>> Listeners;
 };

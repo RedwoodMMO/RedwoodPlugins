@@ -208,6 +208,10 @@ void URedwoodServerGameSubsystem::Deinitialize() {
     );
   }
 
+  if (Requests.IsValid()) {
+    Requests->Stop();
+  }
+
   if (Plugins) {
     Plugins->Shutdown();
   }
@@ -216,6 +220,13 @@ void URedwoodServerGameSubsystem::Deinitialize() {
     ISocketIOClientModule::Get().ReleaseNativePointer(Sidecar);
     Sidecar = nullptr;
   }
+}
+
+FRedwoodRequests &URedwoodServerGameSubsystem::GetRequests() {
+  if (!Requests.IsValid()) {
+    Requests = MakeShared<FRedwoodRequests>();
+  }
+  return *Requests;
 }
 
 URedwoodServerPlugins *URedwoodServerGameSubsystem::GetPlugins() {

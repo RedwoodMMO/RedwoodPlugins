@@ -4,6 +4,7 @@
 
 #include "RedwoodGameplayTags.h"
 #include "RedwoodModule.h"
+#include "RedwoodRequests.h"
 #include "Types/RedwoodTypes.h"
 
 #include "CoreMinimal.h"
@@ -42,6 +43,9 @@ public:
   TSharedPtr<FSocketIONative> GetSidecar() const {
     return Sidecar;
   }
+
+  // Sends requests to the sidecar, and makes sure that they end
+  FRedwoodRequests &GetRequests();
 
   UPROPERTY(BlueprintReadOnly, Category = "Redwood")
   FString RequestId;
@@ -373,6 +377,7 @@ private:
   );
 
   TSharedPtr<FSocketIONative> Sidecar;
+  TSharedPtr<FRedwoodRequests> Requests;
 
   float UpdateSidecarRate = 3.f; // in seconds
   float UpdateSidecarLoadingRate = 0.2f; // in seconds

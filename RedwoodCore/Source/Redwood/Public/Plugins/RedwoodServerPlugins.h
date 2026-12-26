@@ -109,17 +109,15 @@ public:
 
   // For URedwoodServerGameSubsystem.
   void Initialize(URedwoodServerGameSubsystem *InServer);
-  void Shutdown() {
-    Stop();
-  }
+  void Shutdown();
   void BindEvents(const TSharedPtr<FSocketIONative> &Sidecar);
   void HandleEvent(const TSharedPtr<FJsonValue> &Message);
 
 protected:
-  virtual void Stop() override;
   virtual const TCHAR *GetCallEvent() const override {
     return TEXT("realm:plugin:call");
   }
+  virtual FRedwoodRequests *GetRequests() const override;
   virtual TSharedPtr<FSocketIONative> GetReadySocket(ERedwoodPluginHost Host
   ) const override;
   virtual FString GetNotReadyReason(ERedwoodPluginHost Host) const override {

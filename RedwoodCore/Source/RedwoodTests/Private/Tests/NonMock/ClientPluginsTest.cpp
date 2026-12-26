@@ -221,6 +221,26 @@ void FPluginsEvents::Initialize() {
   );
 }
 
+// Logging out ends a call too, so that it doesn't end as the next player's.
+DEFINE_REDWOOD_LATENT_AUTOMATION_COMMAND(FPluginsLogout);
+void FPluginsLogout::Initialize() {
+  TSharedRef<FString> Code = MakeShared<FString>();
+  Redwood->GetPlugins()->Call(
+    TEXT("echo"),
+    TEXT("slow"),
+    nullptr,
+    FRedwoodPluginCallOptions(),
+    FRedwoodPluginResultDelegate::CreateLambda(
+      [Code](const FRedwoodPluginResult &Result) { *Code = Result.ErrorCode; }
+    )
+  );
+  Redwood->Logout();
+  CurrentTest->TestEqual(
+    TEXT("Logged out"), *Code, RedwoodPluginErrors::Timeout
+  );
+  Context->bIsCurrentTestComplete = true;
+}
+
 // Losing the connection ends a call at once, though its answer can't come.
 DEFINE_REDWOOD_LATENT_AUTOMATION_COMMAND(FPluginsLostConnection);
 void FPluginsLostConnection::Initialize() {
@@ -262,9 +282,11 @@ bool FClientPluginsTest::RunTest(const FString &Parameters) {
   ADD_LATENT_AUTOMATION_COMMAND(FPluginsRefusals(Redwood, Context, 4));
   ADD_LATENT_AUTOMATION_COMMAND(FPluginsList(Redwood, Context, 5));
   ADD_LATENT_AUTOMATION_COMMAND(FPluginsEvents(Redwood, Context, 6));
-  ADD_LATENT_AUTOMATION_COMMAND(FPluginsLostConnection(Redwood, Context, 7));
+  ADD_LATENT_AUTOMATION_COMMAND(FPluginsLogout(Redwood, Context, 7));
+  ADD_LATENT_AUTOMATION_COMMAND(FPluginsLogin(Redwood, Context, 8));
+  ADD_LATENT_AUTOMATION_COMMAND(FPluginsLostConnection(Redwood, Context, 9));
 
-  ADD_LATENT_AUTOMATION_COMMAND(FWaitForEnd(Redwood, Context, 8));
+  ADD_LATENT_AUTOMATION_COMMAND(FWaitForEnd(Redwood, Context, 10));
 
   Context->Start();
 

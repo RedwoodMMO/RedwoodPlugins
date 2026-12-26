@@ -9,13 +9,15 @@
 
 void URedwoodServerPlugins::Initialize(URedwoodServerGameSubsystem *InServer) {
   Server = InServer;
-  Start();
 }
 
-void URedwoodServerPlugins::Stop() {
+void URedwoodServerPlugins::Shutdown() {
   Server = nullptr;
   Listeners.Reset();
-  Super::Stop();
+}
+
+FRedwoodRequests *URedwoodServerPlugins::GetRequests() const {
+  return Server.IsValid() ? &Server->GetRequests() : nullptr;
 }
 
 TSharedPtr<FSocketIONative> URedwoodServerPlugins::GetReadySocket(

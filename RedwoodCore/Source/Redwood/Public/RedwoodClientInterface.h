@@ -3,6 +3,7 @@
 #pragma once
 
 #include "RedwoodModule.h"
+#include "RedwoodRequests.h"
 #include "Types/RedwoodTypes.h"
 
 #include "CoreMinimal.h"
@@ -51,6 +52,9 @@ public:
   TSharedPtr<FSocketIONative> GetRealmConnection() const {
     return Realm;
   }
+
+  // Sends requests on both connections, and makes sure that they end
+  FRedwoodRequests &GetRequests();
 
   // Calls backend plugins, and receives their events
   URedwoodClientPlugins *GetPlugins();
@@ -410,6 +414,7 @@ private:
   bool bSentInitialRealmConnectionFailureLog = false;
   TSharedPtr<FSocketIONative> Director;
   TSharedPtr<FSocketIONative> Realm;
+  TSharedPtr<FRedwoodRequests> Requests;
 
   void InitiateRealmHandshake(
     FRedwoodRealm InRealm, FRedwoodSocketConnectedDelegate OnRealmConnected

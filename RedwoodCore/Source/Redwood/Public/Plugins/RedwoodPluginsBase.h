@@ -2,16 +2,15 @@
 
 #pragma once
 
-#include "Containers/Ticker.h"
 #include "CoreMinimal.h"
 #include "UObject/Object.h"
 
-#include "Plugins/RedwoodPendingRequests.h"
 #include "Plugins/RedwoodPluginJson.h"
 #include "Types/RedwoodTypesPlugins.h"
 
 #include "RedwoodPluginsBase.generated.h"
 
+class FRedwoodRequests;
 class FSocketIONative;
 
 /**
@@ -73,16 +72,14 @@ public:
     );
   }
 
-  virtual void BeginDestroy() override;
-
 protected:
-  // Starts and stops watching the requests.
-  void Start();
-  virtual void Stop();
-
   // The name of the message that calls a plugin.
   virtual const TCHAR *GetCallEvent() const
     PURE_VIRTUAL(URedwoodPluginsBase::GetCallEvent, return TEXT(""););
+
+  // What sends the requests. Null before it is initialized.
+  virtual FRedwoodRequests *GetRequests() const
+    PURE_VIRTUAL(URedwoodPluginsBase::GetRequests, return nullptr;);
 
   // The connection to a host, if requests on it would be answered now.
   virtual TSharedPtr<FSocketIONative> GetReadySocket(ERedwoodPluginHost Host
@@ -98,11 +95,9 @@ protected:
     return FString();
   }
 
-  // Sends a request, now or later.
-  virtual void Send(
-    uint64 Id, ERedwoodPluginHost Host, TFunction<void()> DoSend
-  ) {
-    DoSend();
+  // Whether requests to a host have to wait for FRedwoodRequests::SendHeld().
+  virtual bool ShouldHold(ERedwoodPluginHost Host) const {
+    return false;
   }
 
   // Every saga in an answer, also in one that comes too late.
@@ -117,7 +112,7 @@ protected:
     float TimeoutSeconds,
     const TCHAR *ResultField,
     TFunction<void(FRedwoodPluginResult &)> OnAnswer,
-    FRedwoodPendingRequests::FCallback Callback
+    TFunction<void(const FRedwoodPluginResult &)> Callback
   );
 
   static FString ListenerKey(const FString &Plugin, const FString &Event) {
@@ -131,8 +126,6 @@ protected:
     FString &OutEvent,
     TSharedPtr<FJsonValue> &OutPayload
   );
-
-  FRedwoodPendingRequests Pending;
 
 private:
   template <typename TOutput, typename TFunctor>
@@ -157,9 +150,4 @@ private:
       }
     );
   }
-
-  bool HandleTick(float DeltaTime);
-
-  // The core ticker, so that calls also end while the game is paused.
-  FTSTicker::FDelegateHandle TickerHandle;
 };

@@ -46,6 +46,9 @@ static FString GetDirectorOriginAsHttp() {
 } // namespace
 
 void URedwoodClientInterface::Deinitialize() {
+  if (Requests.IsValid()) {
+    Requests->Stop();
+  }
   if (Plugins) {
     Plugins->Shutdown();
   }
@@ -66,6 +69,13 @@ void URedwoodClientInterface::Deinitialize() {
     ISocketIOClientModule::Get().ReleaseNativePointer(Realm);
     Realm = nullptr;
   }
+}
+
+FRedwoodRequests &URedwoodClientInterface::GetRequests() {
+  if (!Requests.IsValid()) {
+    Requests = MakeShared<FRedwoodRequests>();
+  }
+  return *Requests;
 }
 
 URedwoodClientPlugins *URedwoodClientInterface::GetPlugins() {
@@ -147,7 +157,7 @@ void URedwoodClientInterface::InitializeDirectorConnection(
         ),
         *Uri
       );
-      GetPlugins()->HandleConnectionLost(ERedwoodPluginHost::Director);
+      GetRequests().ConnectionLost(Director);
       OnDirectorConnectionLost.Broadcast();
     }
   };
@@ -414,6 +424,9 @@ void URedwoodClientInterface::Logout() {
     );
 
     UGameplayStatics::SaveGameToSlot(SaveGame, TEXT("RedwoodSaveGame"), 0);
+
+    // They were made as the player who left
+    GetRequests().EndAll();
   }
 }
 
@@ -2247,7 +2260,7 @@ void URedwoodClientInterface::InitiateRealmHandshake(
   CurrentRealm = FRedwoodRealm();
   bRealmAuthenticated = false;
   bSelectingCharacter = false;
-  GetPlugins()->HandleConnectionLost(ERedwoodPluginHost::Realm);
+  GetRequests().ConnectionLost(Realm);
 
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
@@ -2301,7 +2314,7 @@ void URedwoodClientInterface::InitiateRealmHandshake(
           );
           bRealmAuthenticated = false;
           bSelectingCharacter = false;
-          GetPlugins()->HandleConnectionLost(ERedwoodPluginHost::Realm);
+          GetRequests().ConnectionLost(Realm);
           OnRealmConnectionLost.Broadcast();
         }
       };
@@ -2839,7 +2852,7 @@ void URedwoodClientInterface::SelectCharacterOnRealm(
       // Another character may have been selected meanwhile
       if (Selection == LastCharacterSelection) {
         bSelectingCharacter = false;
-        GetPlugins()->HandleCharacterSelected();
+        GetRequests().SendHeld();
       }
 
       if (OnSelected) {

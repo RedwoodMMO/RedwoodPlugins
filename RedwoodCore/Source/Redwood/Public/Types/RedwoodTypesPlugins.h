@@ -42,7 +42,8 @@ struct REDWOOD_API FRedwoodPluginCallOptions {
   FString IdempotencyKey;
 
   // The backend gives a plugin 10 seconds by default, and its own answer
-  // should arrive before this gives up.
+  // should arrive before this gives up. 0 waits for as long as the connection
+  // lasts.
   float TimeoutSeconds = 15.f;
 
   // For calls with a struct: leave out the fields that still have the struct's
