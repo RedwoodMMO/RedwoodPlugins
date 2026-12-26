@@ -23,7 +23,8 @@ class USaveGame;
  * RealmName, ProxyId, InstanceId, Name, MapId, ModeId, bContinuousPlay,
  * Password, ShortCode, MaxPlayers, OwnerPlayerId, Channel, ZoneName, ShardName,
  * ParentProxyId, SidecarUri, TrackedParties) and the BlueprintAssignable
- * OnTrackedPartiesUpdated.
+ * OnTrackedPartiesUpdated. The plugin calls are on the object GetPlugins()
+ * returns; see RedwoodPluginsMixinLibrary.h.
  *
  * SendNearbyChatMessage takes no callback, so it is a plain forward: it is here
  * only because it is not a UFUNCTION upstream.
@@ -267,6 +268,38 @@ public:
       PlayerId,
       RW_FWD(FRedwoodGetPartyOutputDelegate, FRedwoodGetPartyOutput, OnOutput)
     );
+  }
+
+  // ---------------------------------------------------------------------
+  // Character ops
+  // ---------------------------------------------------------------------
+
+  /**
+   * Handles one type of character op, instead of OnCharacterOp, until the
+   * callback's object is destroyed. Settle the op with CompleteCharacterOp, and
+   * read its payload with RedwoodPlugin::CharacterOpPayloadToStruct. Bind before
+   * players join.
+   */
+  UFUNCTION(ScriptCallable)
+  static void BindCharacterOp(
+    URedwoodServerGameSubsystem *Subsystem,
+    const FString &Type,
+    const FRedwoodCharacterOpDynamicCallback &Handler
+  ) {
+    Subsystem->BindCharacterOp(
+      Type,
+      Handler.GetUObject(),
+      [Handler](APlayerState *PlayerState, const FRedwoodCharacterOp &Op) {
+        Handler.ExecuteIfBound(PlayerState, Op);
+      }
+    );
+  }
+
+  UFUNCTION(ScriptCallable)
+  static void UnbindCharacterOp(
+    URedwoodServerGameSubsystem *Subsystem, const FString &Type
+  ) {
+    Subsystem->UnbindCharacterOp(Type);
   }
 
   // ---------------------------------------------------------------------

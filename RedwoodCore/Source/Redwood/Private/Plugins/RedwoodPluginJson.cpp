@@ -6,6 +6,7 @@
 #include "Dom/JsonObject.h"
 #include "JsonObjectConverter.h"
 #include "SIOJConvert.h"
+#include "SIOJsonObject.h"
 #include "UObject/PropertyOptional.h"
 #include "UObject/StructOnScope.h"
 #include "UObject/UnrealType.h"
@@ -167,4 +168,14 @@ bool FRedwoodPluginJson::ToStruct(
     OutData,
     IsBlueprintStruct(Struct)
   );
+}
+
+bool FRedwoodPluginJson::ToStruct(
+  USIOJsonObject *Object, const UStruct *Struct, void *OutData
+) {
+  TSharedPtr<FJsonValue> Value;
+  if (IsValid(Object) && Object->GetRootObject().IsValid()) {
+    Value = MakeShared<FJsonValueObject>(Object->GetRootObject());
+  }
+  return ToStruct(Value, Struct, OutData);
 }

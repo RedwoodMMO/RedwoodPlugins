@@ -181,13 +181,7 @@ struct FRedwoodCharacterOp {
   // when a field has the wrong type.
   template <typename T>
   bool GetPayload(T &OutData) const {
-    const TSharedPtr<FJsonObject> Object =
-      Payload ? Payload->GetRootObject() : nullptr;
-    return FRedwoodPluginJson::To(
-      Object.IsValid() ? MakeShared<FJsonValueObject>(Object)
-                       : TSharedPtr<FJsonValue>(),
-      OutData
-    );
+    return FRedwoodPluginJson::ToStruct(Payload, T::StaticStruct(), &OutData);
   }
 };
 

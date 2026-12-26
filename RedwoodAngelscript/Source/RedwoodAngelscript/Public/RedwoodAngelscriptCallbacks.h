@@ -204,3 +204,72 @@ UDELEGATE()
 DECLARE_DYNAMIC_DELEGATE_OneParam(
   FRedwoodTicketingUpdateDynamicCallback, FRedwoodTicketingUpdate, Update
 );
+
+// Plugins and sagas
+
+// Result is never null, but it can hold a JSON null. When bSuccess is false, it
+// has the details the plugin gave.
+UDELEGATE()
+DECLARE_DYNAMIC_DELEGATE_FourParams(
+  FRedwoodCallPluginDynamicCallback,
+  bool,
+  bSuccess,
+  USIOJsonValue *,
+  Result,
+  FString,
+  ErrorCode,
+  FString,
+  Error
+);
+
+UDELEGATE()
+DECLARE_DYNAMIC_DELEGATE_TwoParams(
+  FRedwoodListenForPluginEventDynamicCallback,
+  USIOJsonValue *,
+  Payload,
+  ERedwoodPluginHost,
+  Host
+);
+
+UDELEGATE()
+DECLARE_DYNAMIC_DELEGATE_TwoParams(
+  FRedwoodListPluginsOutputDynamicCallback,
+  FString,
+  Error,
+  const TArray<FRedwoodPluginSummary> &,
+  Plugins
+);
+
+UDELEGATE()
+DECLARE_DYNAMIC_DELEGATE_ThreeParams(
+  FRedwoodServerPluginEventDynamicCallback,
+  USIOJsonValue *,
+  Payload,
+  const TArray<FString> &,
+  CharacterIds,
+  const TArray<APlayerState *> &,
+  Players
+);
+
+UDELEGATE()
+DECLARE_DYNAMIC_DELEGATE_TwoParams(
+  FRedwoodCharacterOpDynamicCallback,
+  APlayerState *,
+  PlayerState,
+  FRedwoodCharacterOp,
+  Op
+);
+
+UDELEGATE()
+DECLARE_DYNAMIC_DELEGATE_OneParam(
+  FRedwoodSagaDynamicCallback, FRedwoodSaga, Saga
+);
+
+UDELEGATE()
+DECLARE_DYNAMIC_DELEGATE_TwoParams(
+  FRedwoodGetSagasOutputDynamicCallback,
+  FString,
+  Error,
+  const TArray<FRedwoodSaga> &,
+  Sagas
+);

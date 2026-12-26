@@ -33,6 +33,9 @@ namespace UnrealBuildTool.Rules {
           // FRedwoodCreateProxyInput and the character/party data setters
           // take USIOJsonObject.
           "SIOJson",
+
+          // Plugin payloads are FJsonValue underneath.
+          "Json",
         }
       );
     }

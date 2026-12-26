@@ -10,7 +10,9 @@
 #include "RedwoodPluginLibrary.generated.h"
 
 // Blueprint conversions between structs and what plugins send and receive. Use
-// these rather than SocketIO's own, which name booleans differently.
+// these rather than SocketIO's own, which name booleans differently. (The
+// RedwoodAngelscript plugin gives scripts their own versions of the struct
+// functions, under the same names.)
 UCLASS()
 class REDWOOD_API URedwoodPluginLibrary : public UBlueprintFunctionLibrary {
   GENERATED_BODY()
@@ -23,7 +25,7 @@ public:
     BlueprintPure,
     CustomThunk,
     Category = "Redwood|Plugins",
-    meta = (CustomStructureParam = "Struct")
+    meta = (CustomStructureParam = "Struct", NotInAngelscript)
   )
   static USIOJsonValue *StructToPluginPayload(
     const int32 &Struct, bool bOmitDefaults = false
@@ -36,7 +38,7 @@ public:
     BlueprintCallable,
     CustomThunk,
     Category = "Redwood|Plugins",
-    meta = (CustomStructureParam = "Struct")
+    meta = (CustomStructureParam = "Struct", NotInAngelscript)
   )
   static bool PluginResultToStruct(USIOJsonValue *Value, int32 &Struct);
   DECLARE_FUNCTION(execPluginResultToStruct);

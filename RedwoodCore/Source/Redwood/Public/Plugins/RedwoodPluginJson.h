@@ -5,6 +5,8 @@
 #include "CoreMinimal.h"
 #include "Dom/JsonValue.h"
 
+class USIOJsonObject;
+
 /**
  * Converts between structs and the JSON that plugins speak. Plugins are written
  * in TypeScript, so names follow its habits: `MailId` is `mailId`, and
@@ -23,6 +25,12 @@ struct REDWOOD_API FRedwoodPluginJson {
   // `Value` changes nothing.
   static bool ToStruct(
     const TSharedPtr<FJsonValue> &Value, const UStruct *Struct, void *OutData
+  );
+
+  // The same for the object that a character op's payload is; null changes
+  // nothing.
+  static bool ToStruct(
+    USIOJsonObject *Object, const UStruct *Struct, void *OutData
   );
 
   template <typename T>
