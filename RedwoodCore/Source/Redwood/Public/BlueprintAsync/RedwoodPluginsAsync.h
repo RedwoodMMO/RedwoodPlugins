@@ -7,9 +7,12 @@
 
 #include "RedwoodAsyncCommon.h"
 #include "RedwoodClientGameSubsystem.h"
+#include "RedwoodServerGameSubsystem.h"
 #include "Types/RedwoodTypesPlugins.h"
 
 #include "RedwoodPluginsAsync.generated.h"
+
+class URedwoodPluginsBase;
 
 UDELEGATE()
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_ThreeParams(
@@ -54,6 +57,27 @@ public:
     float TimeoutSeconds = 15.f
   );
 
+  // The same from a game server, to the plugin's side on this server's realm.
+  UFUNCTION(
+    BlueprintCallable,
+    meta =
+      (BlueprintInternalUseOnly = "true",
+       DisplayName = "Call Plugin From Server",
+       Category = "Redwood|Plugins",
+       WorldContext = "WorldContextObject",
+       AutoCreateRefTerm = "IdempotencyKey",
+       AdvancedDisplay = "IdempotencyKey,TimeoutSeconds")
+  )
+  static URedwoodCallPluginAsync *CallPluginFromServer(
+    URedwoodServerGameSubsystem *Target,
+    UObject *WorldContextObject,
+    FString Plugin,
+    FString Method,
+    USIOJsonValue *Payload,
+    const FString &IdempotencyKey,
+    float TimeoutSeconds = 15.f
+  );
+
   UPROPERTY(BlueprintAssignable)
   FRedwoodCallPluginDynamicDelegate OnSuccess;
 
@@ -63,7 +87,7 @@ public:
 
 private:
   UPROPERTY()
-  URedwoodClientGameSubsystem *Target;
+  URedwoodPluginsBase *Plugins;
 
   FString Plugin;
   FString Method;

@@ -3,33 +3,20 @@
 #include "Plugins/RedwoodClientPlugins.h"
 #include "Plugins/RedwoodClientSagas.h"
 #include "RedwoodClientInterface.h"
-#include "RedwoodModule.h"
 
 #include "Dom/JsonObject.h"
-#include "HAL/PlatformTime.h"
 #include "SocketIONative.h"
 
 void URedwoodClientPlugins::Initialize(URedwoodClientInterface *InClient) {
   Client = InClient;
-  TickerHandle = FTSTicker::GetCoreTicker().AddTicker(
-    FTickerDelegate::CreateUObject(this, &URedwoodClientPlugins::HandleTick)
-  );
+  Start();
 }
 
-void URedwoodClientPlugins::Shutdown() {
-  if (TickerHandle.IsValid()) {
-    FTSTicker::GetCoreTicker().RemoveTicker(TickerHandle);
-    TickerHandle.Reset();
-  }
+void URedwoodClientPlugins::Stop() {
   Client = nullptr;
-  Pending.Reset();
   Held.Reset();
   Listeners.Reset();
-}
-
-void URedwoodClientPlugins::BeginDestroy() {
-  Shutdown();
-  Super::BeginDestroy();
+  Super::Stop();
 }
 
 TSharedPtr<FSocketIONative> URedwoodClientPlugins::GetReadySocket(
@@ -50,71 +37,31 @@ TSharedPtr<FSocketIONative> URedwoodClientPlugins::GetReadySocket(
                                                                : nullptr;
 }
 
-void URedwoodClientPlugins::Request(
-  const TCHAR *Event,
-  const TSharedPtr<FJsonObject> &Message,
-  ERedwoodPluginHost Host,
-  float TimeoutSeconds,
-  const TCHAR *ResultField,
-  TFunction<void(FRedwoodPluginResult &)> OnAnswer,
-  FRedwoodPendingRequests::FCallback Callback
+FString URedwoodClientPlugins::GetNotReadyReason(ERedwoodPluginHost Host
+) const {
+  return Host == ERedwoodPluginHost::Realm
+    ? TEXT("Not connected to a realm")
+    : TEXT("Not connected to the director, or not logged in");
+}
+
+FString URedwoodClientPlugins::GetCaller() const {
+  return Client.IsValid() ? Client->GetPlayerId() : FString();
+}
+
+void URedwoodClientPlugins::HandleSaga(const FRedwoodSaga &Saga) {
+  if (Client.IsValid()) {
+    Client->GetSagas()->Track(Saga);
+  }
+}
+
+void URedwoodClientPlugins::Send(
+  uint64 Id, ERedwoodPluginHost Host, TFunction<void()> DoSend
 ) {
-  const TSharedPtr<FSocketIONative> Socket = GetReadySocket(Host);
-  if (!Socket.IsValid()) {
-    Callback(FRedwoodPluginResult::Failure(
-      RedwoodPluginErrors::NotConnected,
-      Host == ERedwoodPluginHost::Realm
-        ? TEXT("Not connected to a realm")
-        : TEXT("Not connected to the director, or not logged in")
-    ));
-    return;
-  }
-
-  const uint64 Id = Pending.Add(
-    Host, FPlatformTime::Seconds() + TimeoutSeconds, MoveTemp(Callback)
-  );
-  TWeakObjectPtr<URedwoodClientPlugins> WeakThis(this);
-  auto OnResponse = [WeakThis,
-                     Id,
-                     PlayerId = Client->GetPlayerId(),
-                     ResultField = FString(ResultField),
-                     OnAnswer = MoveTemp(OnAnswer
-                     )](const TArray<TSharedPtr<FJsonValue>> &Response) {
-    URedwoodClientPlugins *This = WeakThis.Get();
-    if (!This) {
-      return;
-    }
-    const TSharedPtr<FJsonObject> *Object = nullptr;
-    FRedwoodPluginResult Result;
-    if (Response.Num() > 0 && Response[0].IsValid() &&
-        Response[0]->TryGetObject(Object) && Object) {
-      (*Object)->TryGetStringField(TEXT("error"), Result.Error);
-      (*Object)->TryGetStringField(TEXT("errorCode"), Result.ErrorCode);
-      Result.bSuccess = Result.Error.IsEmpty() && Result.ErrorCode.IsEmpty();
-      Result.Value = (*Object)->TryGetField(ResultField);
-      if (Result.Value.IsValid() && Result.Value->IsNull()) {
-        Result.Value = nullptr;
-      }
-    } else {
-      Result = FRedwoodPluginResult::Failure(
-        RedwoodPluginErrors::InvalidResponse,
-        TEXT("The backend's answer isn't one to a plugin call")
-      );
-    }
-    URedwoodClientInterface *Interface = This->Client.Get();
-    if (OnAnswer && Interface && Interface->GetPlayerId() == PlayerId) {
-      OnAnswer(Result);
-    }
-    This->Pending.Answer(Id, Result);
-  };
-
   if (Host == ERedwoodPluginHost::Realm && Client->IsSelectingCharacter()) {
-    Held.Add({Id, [Socket, Event = FString(Event), Message, OnResponse]() {
-                Socket->Emit(Event, Message, OnResponse);
-              }});
-    return;
+    Held.Add({Id, MoveTemp(DoSend)});
+  } else {
+    DoSend();
   }
-  Socket->Emit(Event, Message, OnResponse);
 }
 
 void URedwoodClientPlugins::HandleCharacterSelected() {
@@ -126,41 +73,6 @@ void URedwoodClientPlugins::HandleCharacterSelected() {
       Request.Send();
     }
   }
-}
-
-void URedwoodClientPlugins::Call(
-  const FString &Plugin,
-  const FString &Method,
-  const TSharedPtr<FJsonValue> &Payload,
-  const FRedwoodPluginCallOptions &Options,
-  FRedwoodPluginResultDelegate OnOutput
-) {
-  TSharedPtr<FJsonObject> Message = MakeShared<FJsonObject>();
-  Message->SetStringField(TEXT("plugin"), Plugin);
-  Message->SetStringField(TEXT("method"), Method);
-  Message->SetField(
-    TEXT("payload"), Payload.IsValid() ? Payload : MakeShared<FJsonValueNull>()
-  );
-  if (!Options.IdempotencyKey.IsEmpty()) {
-    Message->SetStringField(TEXT("idempotencyKey"), Options.IdempotencyKey);
-  }
-  Request(
-    TEXT("plugin:call"),
-    Message,
-    Options.Host,
-    Options.TimeoutSeconds,
-    TEXT("result"),
-    [WeakClient = Client](FRedwoodPluginResult &Result) {
-      FRedwoodSaga Saga;
-      if (Result.bSuccess && FRedwoodSaga::FromJson(Result.Value, Saga)) {
-        Result.Saga = Saga;
-        WeakClient->GetSagas()->Track(Saga);
-      }
-    },
-    [OnOutput](const FRedwoodPluginResult &Result) {
-      OnOutput.ExecuteIfBound(Result);
-    }
-  );
 }
 
 void URedwoodClientPlugins::List(
@@ -185,12 +97,6 @@ void URedwoodClientPlugins::List(
       OnOutput.ExecuteIfBound(Result.Error, Plugins);
     }
   );
-}
-
-FString URedwoodClientPlugins::ListenerKey(
-  const FString &Plugin, const FString &Event
-) {
-  return Plugin + TEXT("\n") + Event;
 }
 
 FDelegateHandle URedwoodClientPlugins::Listen(
@@ -233,18 +139,11 @@ void URedwoodClientPlugins::BindEvents(
 void URedwoodClientPlugins::HandleEvent(
   const TSharedPtr<FJsonValue> &Message, ERedwoodPluginHost Host
 ) {
-  const TSharedPtr<FJsonObject> *Object = nullptr;
   FString Plugin;
   FString Event;
-  if (!Message.IsValid() || !Message->TryGetObject(Object) || !Object ||
-      !(*Object)->TryGetStringField(TEXT("plugin"), Plugin) ||
-      !(*Object)->TryGetStringField(TEXT("event"), Event)) {
-    UE_LOG(LogRedwood, Warning, TEXT("Ignoring a malformed plugin event"));
+  TSharedPtr<FJsonValue> Payload;
+  if (!ReadEvent(Message, Plugin, Event, Payload)) {
     return;
-  }
-  TSharedPtr<FJsonValue> Payload = (*Object)->TryGetField(TEXT("payload"));
-  if (!Payload.IsValid()) {
-    Payload = MakeShared<FJsonValueNull>();
   }
 
   if (OnPluginEvent.IsBound()) {
@@ -264,17 +163,4 @@ void URedwoodClientPlugins::HandleConnectionLost(ERedwoodPluginHost Host) {
     Held.Reset();
   }
   Pending.ConnectionLost(Host);
-}
-
-bool URedwoodClientPlugins::HandleTick(float DeltaTime) {
-  // Not every way to lose a connection has a callback (logging out, or leaving
-  // a realm), so look as well.
-  for (const ERedwoodPluginHost Host :
-       {ERedwoodPluginHost::Director, ERedwoodPluginHost::Realm}) {
-    if (Pending.HasAny(Host) && !GetReadySocket(Host).IsValid()) {
-      Pending.ConnectionLost(Host);
-    }
-  }
-  Pending.Expire(FPlatformTime::Seconds());
-  return true;
 }

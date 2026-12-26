@@ -2,13 +2,9 @@
 
 #pragma once
 
-#include "Containers/Ticker.h"
 #include "CoreMinimal.h"
-#include "UObject/Object.h"
 
-#include "Plugins/RedwoodPendingRequests.h"
-#include "Plugins/RedwoodPluginJson.h"
-#include "Types/RedwoodTypesPlugins.h"
+#include "Plugins/RedwoodPluginsBase.h"
 
 #include "RedwoodClientPlugins.generated.h"
 
@@ -34,59 +30,10 @@ class URedwoodClientInterface;
  * the plugin may have done what was asked.
  */
 UCLASS(BlueprintType)
-class REDWOOD_API URedwoodClientPlugins : public UObject {
+class REDWOOD_API URedwoodClientPlugins : public URedwoodPluginsBase {
   GENERATED_BODY()
 
 public:
-  // Calls a plugin's method with any JSON value, or none.
-  void Call(
-    const FString &Plugin,
-    const FString &Method,
-    const TSharedPtr<FJsonValue> &Payload,
-    const FRedwoodPluginCallOptions &Options,
-    FRedwoodPluginResultDelegate OnOutput
-  );
-
-  // Calls a plugin's method with a struct, and gives its answer as another (see
-  // FRedwoodPluginJson for the names). `OnOutput` takes the result and the
-  // output, which has its defaults unless the call succeeded. It doesn't run
-  // once `Owner` is destroyed.
-  template <typename TInput, typename TOutput, typename TFunctor>
-  void Call(
-    const FString &Plugin,
-    const FString &Method,
-    const TInput &Input,
-    const FRedwoodPluginCallOptions &Options,
-    const UObject *Owner,
-    TFunctor OnOutput
-  ) {
-    Call(
-      Plugin,
-      Method,
-      FRedwoodPluginJson::From(Input, Options.bOmitDefaults),
-      Options,
-      TypedOutput<TOutput>(Owner, MoveTemp(OnOutput))
-    );
-  }
-
-  // The same for a method without input.
-  template <typename TOutput, typename TFunctor>
-  void Call(
-    const FString &Plugin,
-    const FString &Method,
-    const FRedwoodPluginCallOptions &Options,
-    const UObject *Owner,
-    TFunctor OnOutput
-  ) {
-    Call(
-      Plugin,
-      Method,
-      nullptr,
-      Options,
-      TypedOutput<TOutput>(Owner, MoveTemp(OnOutput))
-    );
-  }
-
   // Listens for a plugin's event, from either side. It lasts across reconnects
   // and realm changes, until StopListening or until the object the delegate is
   // bound to is destroyed.
@@ -135,14 +82,30 @@ public:
 
   // For URedwoodClientInterface.
   void Initialize(URedwoodClientInterface *InClient);
-  void Shutdown();
+  void Shutdown() {
+    Stop();
+  }
   void BindEvents(
     const TSharedPtr<FSocketIONative> &Socket, ERedwoodPluginHost Host
   );
   void HandleConnectionLost(ERedwoodPluginHost Host);
   void HandleCharacterSelected();
 
-  virtual void BeginDestroy() override;
+protected:
+  virtual void Stop() override;
+  virtual const TCHAR *GetCallEvent() const override {
+    return TEXT("plugin:call");
+  }
+  // Which connection serves a host is decided only here and in BindEvents'
+  // callers.
+  virtual TSharedPtr<FSocketIONative> GetReadySocket(ERedwoodPluginHost Host
+  ) const override;
+  virtual FString GetNotReadyReason(ERedwoodPluginHost Host) const override;
+  virtual FString GetCaller() const override;
+  virtual void Send(
+    uint64 Id, ERedwoodPluginHost Host, TFunction<void()> DoSend
+  ) override;
+  virtual void HandleSaga(const FRedwoodSaga &Saga) override;
 
 private:
   // It makes its requests here, so that they always end too.
@@ -152,56 +115,11 @@ private:
     void(const TSharedPtr<FJsonValue> &, ERedwoodPluginHost)>
     FEventListeners;
 
-  template <typename TOutput, typename TFunctor>
-  static FRedwoodPluginResultDelegate TypedOutput(
-    const UObject *Owner, TFunctor OnOutput
-  ) {
-    return FRedwoodPluginResultDelegate::CreateWeakLambda(
-      Owner,
-      [OnOutput =
-         MoveTemp(OnOutput)](const FRedwoodPluginResult &Result) mutable {
-        TOutput Output;
-        if (Result.bSuccess && !FRedwoodPluginJson::To(Result.Value, Output)) {
-          FRedwoodPluginResult Invalid = FRedwoodPluginResult::Failure(
-            RedwoodPluginErrors::InvalidResponse,
-            TEXT("The plugin's answer doesn't have the expected form")
-          );
-          Invalid.Value = Result.Value;
-          OnOutput(Invalid, TOutput());
-          return;
-        }
-        OnOutput(Result, Output);
-      }
-    );
-  }
-
-  // The connection to a host, if requests on it would be answered now. Which
-  // connection serves a host is decided only here and in BindEvents' callers.
-  TSharedPtr<FSocketIONative> GetReadySocket(ERedwoodPluginHost Host) const;
-
-  // `ResultField` is where the answer has its value. `OnAnswer` runs for every
-  // answer to the player who asked, also one that comes too late for
-  // `Callback`.
-  void Request(
-    const TCHAR *Event,
-    const TSharedPtr<FJsonObject> &Message,
-    ERedwoodPluginHost Host,
-    float TimeoutSeconds,
-    const TCHAR *ResultField,
-    TFunction<void(FRedwoodPluginResult &)> OnAnswer,
-    FRedwoodPendingRequests::FCallback Callback
-  );
-
   void HandleEvent(
     const TSharedPtr<FJsonValue> &Message, ERedwoodPluginHost Host
   );
 
-  bool HandleTick(float DeltaTime);
-
-  static FString ListenerKey(const FString &Plugin, const FString &Event);
-
   TWeakObjectPtr<URedwoodClientInterface> Client;
-  FRedwoodPendingRequests Pending;
   // Requests to the realm that wait until it knows the selected character, so
   // that they don't run as the one before, or as none.
   struct FHeldRequest {
@@ -211,6 +129,4 @@ private:
   TArray<FHeldRequest> Held;
   // Shared, because a listener can add another while one is called.
   TMap<FString, TSharedRef<FEventListeners>> Listeners;
-  // The core ticker, so that calls also end while the game is paused.
-  FTSTicker::FDelegateHandle TickerHandle;
 };

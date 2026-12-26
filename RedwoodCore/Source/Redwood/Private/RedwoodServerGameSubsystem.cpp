@@ -1,6 +1,7 @@
 // Copyright Incanta Games. All Rights Reserved.
 
 #include "RedwoodServerGameSubsystem.h"
+#include "Plugins/RedwoodServerPlugins.h"
 #include "RedwoodCharacterComponent.h"
 #include "RedwoodClientExecCommand.h"
 #include "RedwoodCommonGameSubsystem.h"
@@ -207,14 +208,28 @@ void URedwoodServerGameSubsystem::Deinitialize() {
     );
   }
 
+  if (Plugins) {
+    Plugins->Shutdown();
+  }
+
   if (Sidecar.IsValid()) {
     ISocketIOClientModule::Get().ReleaseNativePointer(Sidecar);
     Sidecar = nullptr;
   }
 }
 
+URedwoodServerPlugins *URedwoodServerGameSubsystem::GetPlugins() {
+  if (!Plugins) {
+    Plugins = NewObject<URedwoodServerPlugins>(this);
+    Plugins->Initialize(this);
+  }
+  return Plugins;
+}
+
 void URedwoodServerGameSubsystem::InitializeSidecar() {
   Sidecar = ISocketIOClientModule::Get().NewValidNativePointer();
+
+  GetPlugins()->BindEvents(Sidecar);
 
   Sidecar->OnEvent(
     TEXT("realm:servers:session:load-map"),
@@ -3143,12 +3158,30 @@ void URedwoodServerGameSubsystem::ApplyCharacterOp(
   }
 
   // Plugin and game types: the game applies them, then calls
-  // CompleteCharacterOp. Without a listener, the op stays pending.
+  // CompleteCharacterOp. Without a handler or a listener, the op stays pending.
+  if (const FRedwoodCharacterOpDelegate *Found =
+        CharacterOpHandlers.Find(Op.Type)) {
+    // A copy, because the handler can bind others
+    const FRedwoodCharacterOpDelegate Handler = *Found;
+    if (Handler.ExecuteIfBound(PlayerState, Op)) {
+      return;
+    }
+  }
   if (!OnCharacterOp.IsBound()) {
     Component->OpsInFlight.Remove(Op.Id);
     return;
   }
   OnCharacterOp.Broadcast(PlayerState, Op);
+}
+
+void URedwoodServerGameSubsystem::BindCharacterOp(
+  const FString &Type, const FRedwoodCharacterOpDelegate &Handler
+) {
+  CharacterOpHandlers.Add(Type, Handler);
+}
+
+void URedwoodServerGameSubsystem::UnbindCharacterOp(const FString &Type) {
+  CharacterOpHandlers.Remove(Type);
 }
 
 void URedwoodServerGameSubsystem::CompleteCharacterOp(

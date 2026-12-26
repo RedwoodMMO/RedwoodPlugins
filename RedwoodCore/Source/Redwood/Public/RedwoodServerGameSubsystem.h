@@ -17,6 +17,7 @@
 #include "RedwoodServerGameSubsystem.generated.h"
 
 class AGameModeBase;
+class URedwoodServerPlugins;
 class URedwoodSyncItemAsset;
 class URedwoodSyncComponent;
 
@@ -32,6 +33,15 @@ public:
 
   UFUNCTION(BlueprintCallable, Category = "Redwood")
   void CallExecCommandOnAllClients(const FString &Command);
+
+  // Calls backend plugins, and receives the events they send to this server.
+  // Never null; without a sidecar, its calls fail with `not_connected`.
+  UFUNCTION(BlueprintPure, Category = "Redwood")
+  URedwoodServerPlugins *GetPlugins();
+
+  TSharedPtr<FSocketIONative> GetSidecar() const {
+    return Sidecar;
+  }
 
   UPROPERTY(BlueprintReadOnly, Category = "Redwood")
   FString RequestId;
@@ -127,11 +137,31 @@ public:
   // Character ops: changes the backend queued for characters this server
   // holds. They are claimed when a player joins and when the backend says
   // more are waiting. Built-in section ops and kicks are applied by the
-  // plugin; every other type is broadcast here. Apply it with your game's
+  // plugin; every other type that has no handler (BindCharacterOp) is
+  // broadcast here. Apply it with your game's
   // rules, then call CompleteCharacterOp (an op nobody completes stays
   // pending and is delivered again on the next claim).
   UPROPERTY(BlueprintAssignable, Category = "Redwood")
   FRedwoodCharacterOpDynamicDelegate OnCharacterOp;
+
+  // Handles one type of character op, instead of OnCharacterOp. The handler
+  // takes the player and the op, and settles it with CompleteCharacterOp, now
+  // or later. A type has one handler, so that an op is applied once: a new one
+  // replaces the one before. Bind before players join, because ops that
+  // arrived without a handler wait for the player's next claim.
+  template <typename TFunctor>
+  void BindCharacterOp(
+    const FString &Type, const UObject *Owner, TFunctor Handler
+  ) {
+    BindCharacterOp(
+      Type,
+      FRedwoodCharacterOpDelegate::CreateWeakLambda(Owner, MoveTemp(Handler))
+    );
+  }
+  void BindCharacterOp(
+    const FString &Type, const FRedwoodCharacterOpDelegate &Handler
+  );
+  void UnbindCharacterOp(const FString &Type);
 
   // A built-in op changed a column of a player's character; the character
   // components that map it were already reloaded. Refresh derived state.
@@ -160,6 +190,11 @@ public:
 
 private:
   void ApplyCharacterOp(APlayerState *PlayerState, const FRedwoodCharacterOp &Op);
+
+  TMap<FString, FRedwoodCharacterOpDelegate> CharacterOpHandlers;
+
+  UPROPERTY()
+  URedwoodServerPlugins *Plugins = nullptr;
 
 public:
   void FlushZoneData();

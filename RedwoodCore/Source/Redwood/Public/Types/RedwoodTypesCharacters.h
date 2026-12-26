@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include "Plugins/RedwoodPluginJson.h"
 #include "RedwoodTypesCommon.h"
 
 #include "RedwoodTypesCharacters.generated.h"
@@ -175,7 +176,23 @@ struct FRedwoodCharacterOp {
   // Times this op was delivered (or tried offline), including this one.
   UPROPERTY(BlueprintReadOnly, Category = "Redwood")
   int32 Attempts = 0;
+
+  // Fills a struct from Payload (see FRedwoodPluginJson for the names). False
+  // when a field has the wrong type.
+  template <typename T>
+  bool GetPayload(T &OutData) const {
+    const TSharedPtr<FJsonObject> Object =
+      Payload ? Payload->GetRootObject() : nullptr;
+    return FRedwoodPluginJson::To(
+      Object.IsValid() ? MakeShared<FJsonValueObject>(Object)
+                       : TSharedPtr<FJsonValue>(),
+      OutData
+    );
+  }
 };
+
+typedef TDelegate<void(APlayerState *, const FRedwoodCharacterOp &)>
+  FRedwoodCharacterOpDelegate;
 
 UDELEGATE()
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(

@@ -2,6 +2,7 @@
 
 #include "BlueprintAsync/RedwoodPluginsAsync.h"
 #include "Plugins/RedwoodClientPlugins.h"
+#include "Plugins/RedwoodServerPlugins.h"
 
 namespace {
 
@@ -27,7 +28,7 @@ URedwoodCallPluginAsync *URedwoodCallPluginAsync::CallPlugin(
   float TimeoutSeconds
 ) {
   URedwoodCallPluginAsync *Action = NewObject<URedwoodCallPluginAsync>();
-  Action->Target = Target;
+  Action->Plugins = Target->GetPlugins();
   Action->Plugin = Plugin;
   Action->Method = Method;
   Action->Payload = IsValid(Payload) ? Payload->GetRootValue() : nullptr;
@@ -39,8 +40,30 @@ URedwoodCallPluginAsync *URedwoodCallPluginAsync::CallPlugin(
   return Action;
 }
 
+URedwoodCallPluginAsync *URedwoodCallPluginAsync::CallPluginFromServer(
+  URedwoodServerGameSubsystem *Target,
+  UObject *WorldContextObject,
+  FString Plugin,
+  FString Method,
+  USIOJsonValue *Payload,
+  const FString &IdempotencyKey,
+  float TimeoutSeconds
+) {
+  URedwoodCallPluginAsync *Action = NewObject<URedwoodCallPluginAsync>();
+  Action->Plugins = Target->GetPlugins();
+  Action->Plugin = Plugin;
+  Action->Method = Method;
+  Action->Payload = IsValid(Payload) ? Payload->GetRootValue() : nullptr;
+  Action->Options.Host = ERedwoodPluginHost::Realm;
+  Action->Options.IdempotencyKey = IdempotencyKey;
+  Action->Options.TimeoutSeconds = TimeoutSeconds;
+  Action->RegisterWithGameInstance(WorldContextObject);
+
+  return Action;
+}
+
 void URedwoodCallPluginAsync::Activate() {
-  Target->GetPlugins()->Call(
+  Plugins->Call(
     Plugin,
     Method,
     Payload,
