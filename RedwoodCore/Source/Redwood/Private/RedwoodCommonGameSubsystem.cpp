@@ -984,16 +984,16 @@ USIOJsonObject *URedwoodCommonGameSubsystem::SerializeBackendData(
 }
 
 bool URedwoodCommonGameSubsystem::ShouldUseBackend(UWorld *World) {
-  if (!World) {
-    return false;
-  }
-
 #if WITH_EDITOR
   URedwoodEditorSettings *RedwoodEditorSettings =
     GetMutableDefault<URedwoodEditorSettings>();
 
-  return World->WorldType != EWorldType::PIE ||
-    RedwoodEditorSettings->bUseBackendInPIE;
+  // There is no world while a map loads, and answers from the backend can come
+  // in then. A game that runs inside the editor is always PIE.
+  const bool bIsPIE =
+    World ? World->WorldType == EWorldType::PIE : GIsEditor;
+
+  return !bIsPIE || RedwoodEditorSettings->bUseBackendInPIE;
 #else
   return true;
 #endif

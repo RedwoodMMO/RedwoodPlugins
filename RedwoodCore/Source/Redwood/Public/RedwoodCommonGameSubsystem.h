@@ -90,6 +90,8 @@ public:
     bool &bErrored
   );
 
+  // False only in PIE, unless the editor settings say to use the backend there.
+  // World can be null, as it is while a map loads.
   UFUNCTION(BlueprintPure, Category = "Redwood")
   static bool ShouldUseBackend(UWorld *World);
 

@@ -29,6 +29,7 @@ public class RedwoodTests : ModuleRules {
         "UnrealEd",
         "BlueprintGraph",
         "Redwood",
+        "RedwoodEditor",
         "Json",
         "SIOJson",
         "SocketIOClient",
