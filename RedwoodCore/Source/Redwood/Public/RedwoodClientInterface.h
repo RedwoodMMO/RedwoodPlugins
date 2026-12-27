@@ -19,6 +19,17 @@
 class URedwoodClientPlugins;
 class URedwoodClientSagas;
 
+// The connections of a client
+enum class ERedwoodConnection : uint8 { Director, Realm };
+
+// How long a request may take
+enum class ERedwoodRequestLimit : uint8 {
+  // URedwoodSettings::RequestTimeout
+  Default,
+  // For as long as the connection lasts
+  Connection
+};
+
 // This class is separated from URedwoodClientGameSubsystem
 // so that we can use it in automated tests without instantiating
 // a whole world.
@@ -53,8 +64,27 @@ public:
     return Realm;
   }
 
+  TSharedPtr<FSocketIONative> GetConnection(ERedwoodConnection Connection
+  ) const {
+    return Connection == ERedwoodConnection::Director ? Director : Realm;
+  }
+
+  // A connection was replaced by a new one, which has no event handlers yet.
+  // It happens each time the player goes to a realm, but not on a reconnect.
+  TMulticastDelegate<void(ERedwoodConnection)> OnConnectionCreated;
+
   // Sends requests on both connections, and makes sure that they end
   FRedwoodRequests &GetRequests();
+
+  // Sends a request. `Callback` runs once: with the backend's answer, or with an
+  // error when there is none.
+  void SendRequest(
+    ERedwoodConnection Connection,
+    const TCHAR *Event,
+    const TSharedPtr<FJsonObject> &Message,
+    FRedwoodPendingRequests::FCallback Callback,
+    ERedwoodRequestLimit Limit = ERedwoodRequestLimit::Default
+  );
 
   // Calls backend plugins, and receives their events
   URedwoodClientPlugins *GetPlugins();
@@ -418,12 +448,24 @@ private:
   TSharedPtr<FSocketIONative> Realm;
   TSharedPtr<FRedwoodRequests> Requests;
 
-  // Sends a request with the time limit from the settings.
-  void SendRequest(
-    const TSharedPtr<FSocketIONative> &Socket,
+  // For answers that only say whether it worked
+  void SendForError(
+    ERedwoodConnection Connection,
     const TCHAR *Event,
     const TSharedPtr<FJsonObject> &Message,
-    FRedwoodPendingRequests::FCallback Callback
+    FRedwoodErrorOutputDelegate OnOutput
+  );
+
+  // For the other answers, which `Read` puts into the output. The error is
+  // already there.
+  template <typename TOutput, typename TDelegate, typename TRead>
+  void SendFor(
+    ERedwoodConnection Connection,
+    const TCHAR *Event,
+    const TSharedPtr<FJsonObject> &Message,
+    TDelegate OnOutput,
+    TRead Read,
+    ERedwoodRequestLimit Limit = ERedwoodRequestLimit::Default
   );
 
   // For the sockets' callbacks to call last: the game can open another
@@ -501,7 +543,25 @@ private:
 
   void AttemptJoinMatchmaking();
   void AttemptJoinCustom();
+
+  // A ticket is the queue or the matchmaking that the player joined. Only the
+  // last one counts, and its updates go to OnTicketingUpdate until it is over.
   FRedwoodTicketingUpdateDelegate OnTicketingUpdate;
+  // Changes when a ticket starts and when it is over
+  int32 LastTicket = 0;
+  // The one whose join wasn't answered
+  int32 AbandonedTicket = 0;
+  FTimerHandle TicketTimer;
+  float TicketPingSeconds = 0;
+  void StartTicket(const FRedwoodTicketingUpdateDelegate &OnUpdate);
+  void EndTicket(ERedwoodTicketingUpdateType Type, const FString &Message);
+  // Ends it without telling the game
+  void ForgetTicket();
+  void SendJoin(const TCHAR *Event, const TSharedPtr<FJsonObject> &Payload);
+  // Whether to join later, when `Retry` is called, because there are no pings.
+  bool WaitForPings(void (URedwoodClientInterface::*Retry)());
+  TArray<TSharedPtr<FJsonValue>> MakeTicketRegions() const;
+
   FString TicketingProfileId;
   TArray<FString> TicketingRegions;
   bool bTicketingTransferWholeParty = false;

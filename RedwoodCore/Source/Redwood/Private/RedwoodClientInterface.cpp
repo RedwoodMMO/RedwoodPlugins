@@ -59,6 +59,163 @@ static void EndLogin(
   OnUpdate.ExecuteIfBound(Update);
 }
 
+static FString NotConnectedTo(ERedwoodConnection Connection) {
+  return Connection == ERedwoodConnection::Director
+    ? TEXT("Not connected to Director.")
+    : TEXT("Not connected to Realm.");
+}
+
+// The functions below read parts of the backend's answers. A part that is
+// missing, as after an error, reads as empty.
+
+static TArray<TSharedPtr<FJsonValue>> ReadArray(
+  const FJsonObject &Object, const TCHAR *Field
+) {
+  const TArray<TSharedPtr<FJsonValue>> *Values = nullptr;
+  return Object.TryGetArrayField(Field, Values)
+    ? *Values
+    : TArray<TSharedPtr<FJsonValue>>();
+}
+
+static FRedwoodPlayer ReadPlayer(const FJsonObject &Object) {
+  FRedwoodPlayer Player;
+  Player.PlayerId = Object.GetStringField(TEXT("playerId"));
+  Player.Nickname = Object.GetStringField(TEXT("nickname"));
+  Player.FriendshipState = URedwoodCommonGameSubsystem::ParseFriendListType(
+    Object.GetStringField(TEXT("friendshipState"))
+  );
+
+  const TSharedPtr<FJsonObject> *OnlineState = nullptr;
+  Player.bOnline = Object.TryGetObjectField(TEXT("onlineState"), OnlineState);
+  const TSharedPtr<FJsonObject> *Realm = nullptr;
+  Player.bPlaying = Player.bOnline &&
+    (*OnlineState)->TryGetObjectField(TEXT("realm"), Realm);
+  if (Player.bPlaying) {
+    Player.OnlineStateRealm.RealmName =
+      (*Realm)->GetStringField(TEXT("realmName"));
+    Player.OnlineStateRealm.ProxyId = (*Realm)->GetStringField(TEXT("proxyId"));
+    Player.OnlineStateRealm.ZoneName =
+      (*Realm)->GetStringField(TEXT("zoneName"));
+    Player.OnlineStateRealm.ShardName =
+      (*Realm)->GetStringField(TEXT("shardName"));
+    Player.OnlineStateRealm.CharacterId =
+      (*Realm)->GetStringField(TEXT("characterId"));
+  }
+  return Player;
+}
+
+static void ReadPlayers(
+  const FJsonObject &Answer, FRedwoodListPlayersOutput &Output
+) {
+  for (const TSharedPtr<FJsonValue> &Player :
+       ReadArray(Answer, TEXT("players"))) {
+    Output.Players.Add(ReadPlayer(*Player->AsObject()));
+  }
+}
+
+static TArray<FRedwoodRealmContact> ReadContacts(
+  const FJsonObject &Answer, const TCHAR *Field
+) {
+  TArray<FRedwoodRealmContact> Contacts;
+  for (const TSharedPtr<FJsonValue> &Value : ReadArray(Answer, Field)) {
+    const TSharedPtr<FJsonObject> Object = Value->AsObject();
+    FRedwoodRealmContact &Contact = Contacts.AddDefaulted_GetRef();
+    Contact.CharacterId = Object->GetStringField(TEXT("characterId"));
+    Contact.CharacterName = Object->GetStringField(TEXT("characterName"));
+    Contact.Description = Object->GetStringField(TEXT("description"));
+  }
+  return Contacts;
+}
+
+static void ReadGuilds(
+  const FJsonObject &Answer, FRedwoodListGuildsOutput &Output
+) {
+  for (const TSharedPtr<FJsonValue> &Guild :
+       ReadArray(Answer, TEXT("guilds"))) {
+    Output.Guilds.Add(
+      URedwoodCommonGameSubsystem::ParseGuildInfo(Guild->AsObject())
+    );
+  }
+}
+
+static void ReadGuild(
+  const FJsonObject &Answer, FRedwoodGetGuildOutput &Output
+) {
+  const TSharedPtr<FJsonObject> *Guild = nullptr;
+  if (Answer.TryGetObjectField(TEXT("guild"), Guild)) {
+    Output.Guild = URedwoodCommonGameSubsystem::ParseGuildInfo(*Guild);
+  }
+}
+
+static void ReadAlliances(
+  const FJsonObject &Answer, FRedwoodListAlliancesOutput &Output
+) {
+  for (const TSharedPtr<FJsonValue> &Alliance :
+       ReadArray(Answer, TEXT("alliances"))) {
+    Output.Alliances.Add(
+      URedwoodCommonGameSubsystem::ParseAlliance(Alliance->AsObject())
+    );
+  }
+  // Only when the list was asked for one guild
+  for (const TSharedPtr<FJsonValue> &State :
+       ReadArray(Answer, TEXT("guildStates"))) {
+    Output.GuildStates.Add(
+      URedwoodCommonGameSubsystem::ParseGuildAndAllianceMemberState(
+        State->AsString()
+      )
+    );
+  }
+}
+
+static TArray<FRedwoodCharacterBackend> ReadCharacters(const FJsonObject &Answer
+) {
+  TArray<FRedwoodCharacterBackend> Characters;
+  for (const TSharedPtr<FJsonValue> &Character :
+       ReadArray(Answer, TEXT("characters"))) {
+    Characters.Add(
+      URedwoodCommonGameSubsystem::ParseCharacter(Character->AsObject())
+    );
+  }
+  return Characters;
+}
+
+static void ReadCharacter(
+  const FJsonObject &Answer, FRedwoodGetCharacterOutput &Output
+) {
+  const TSharedPtr<FJsonObject> *Character = nullptr;
+  if (Answer.TryGetObjectField(TEXT("character"), Character)) {
+    Output.Character = URedwoodCommonGameSubsystem::ParseCharacter(*Character);
+  }
+}
+
+static bool ReadParty(
+  const FJsonObject &Answer, FRedwoodGetPartyOutput &Output
+) {
+  const TSharedPtr<FJsonObject> *Party = nullptr;
+  if (!Output.Error.IsEmpty() ||
+      !Answer.TryGetObjectField(TEXT("party"), Party)) {
+    return false;
+  }
+  Output.Party = URedwoodCommonGameSubsystem::ParseParty(*Party);
+  return true;
+}
+
+static void ReadGlobalData(
+  const FJsonObject &Answer, FRedwoodGetGlobalDataOutput &Output
+) {
+  if (!Output.Error.IsEmpty()) {
+    return;
+  }
+  // Null when no version has been published yet
+  Answer.TryGetNumberField(TEXT("id"), Output.Id);
+
+  const TSharedPtr<FJsonObject> *Data = nullptr;
+  if (Answer.TryGetObjectField(TEXT("data"), Data)) {
+    Output.Data = NewObject<USIOJsonObject>();
+    Output.Data->SetRootObject(*Data);
+  }
+}
+
 } // namespace
 
 void URedwoodClientInterface::Deinitialize() {
@@ -75,6 +232,7 @@ void URedwoodClientInterface::Deinitialize() {
   TimerManager.ClearTimer(DirectorReauthenticationTimer);
   TimerManager.ClearTimer(ReauthenticationAttemptTimer);
   OnFirstRealmHandshake.Unbind();
+  ForgetTicket();
 
   CloseConnection(Director);
   CloseConnection(Realm);
@@ -96,16 +254,71 @@ void URedwoodClientInterface::CloseConnection(
 }
 
 void URedwoodClientInterface::SendRequest(
-  const TSharedPtr<FSocketIONative> &Socket,
+  ERedwoodConnection Connection,
   const TCHAR *Event,
   const TSharedPtr<FJsonObject> &Message,
-  FRedwoodPendingRequests::FCallback Callback
+  FRedwoodPendingRequests::FCallback Callback,
+  ERedwoodRequestLimit Limit
 ) {
+  const TSharedPtr<FSocketIONative> Socket = GetConnection(Connection);
+  if (!Socket.IsValid() || !Socket->bIsConnected) {
+    if (Callback) {
+      Callback(FRedwoodAnswer::Failure(
+        ERedwoodAnswerStatus::NotSent, NotConnectedTo(Connection)
+      ));
+    }
+    return;
+  }
+
   FRedwoodRequest Request;
   Request.Event = Event;
   Request.Message = Message;
-  Request.TimeoutSeconds = GetDefault<URedwoodSettings>()->RequestTimeout;
+  Request.TimeoutSeconds = Limit == ERedwoodRequestLimit::Default
+    ? GetDefault<URedwoodSettings>()->RequestTimeout
+    : 0;
   GetRequests().Send(Socket, MoveTemp(Request), MoveTemp(Callback));
+}
+
+void URedwoodClientInterface::SendForError(
+  ERedwoodConnection Connection,
+  const TCHAR *Event,
+  const TSharedPtr<FJsonObject> &Message,
+  FRedwoodErrorOutputDelegate OnOutput
+) {
+  SendRequest(
+    Connection,
+    Event,
+    Message,
+    [OnOutput](const FRedwoodAnswer &Answer) {
+      OnOutput.ExecuteIfBound(Answer.Error);
+    }
+  );
+}
+
+template <typename TOutput, typename TDelegate, typename TRead>
+void URedwoodClientInterface::SendFor(
+  ERedwoodConnection Connection,
+  const TCHAR *Event,
+  const TSharedPtr<FJsonObject> &Message,
+  TDelegate OnOutput,
+  TRead Read,
+  ERedwoodRequestLimit Limit
+) {
+  SendRequest(
+    Connection,
+    Event,
+    Message,
+    [OnOutput, Read](const FRedwoodAnswer &Answer) {
+      TOutput Output;
+      Output.Error = Answer.Error;
+      // Some answers have more to say than their error.
+      if (Answer.Object.IsValid()) {
+        Read(*Answer.Object, Output);
+      }
+      OnOutput.ExecuteIfBound(Output);
+    },
+    Limit
+  );
 }
 
 FRedwoodRequests &URedwoodClientInterface::GetRequests() {
@@ -156,6 +369,7 @@ void URedwoodClientInterface::InitializeDirectorConnection(
 
   GetPlugins()->BindEvents(Director, ERedwoodPluginHost::Director);
   GetSagas()->BindEvents(Director);
+  OnConnectionCreated.Broadcast(ERedwoodConnection::Director);
 
   Director->OnEvent(
     TEXT("player:account-verified"),
@@ -242,6 +456,11 @@ void URedwoodClientInterface::HandleRealmLost() {
   bSelectingCharacter = false;
   TimerManager.ClearTimer(ReauthenticationAttemptTimer);
   GetRequests().ConnectionLost(Realm);
+  // The backend takes the player out of the queue
+  EndTicket(
+    ERedwoodTicketingUpdateType::TicketError,
+    RedwoodRequestErrors::ConnectionLost
+  );
   OnRealmConnectionLost.Broadcast();
 }
 
@@ -338,6 +557,11 @@ void URedwoodClientInterface::HandleRegionsChanged(
     RegionLatency->Id = Region.Name;
     RegionLatency->Url = Region.Ping;
     Regions.Add(RegionLatency->Id, RegionLatency);
+  }
+  for (auto It = PingAverages.CreateIterator(); It; ++It) {
+    if (!Regions.Contains(It.Key())) {
+      It.RemoveCurrent();
+    }
   }
 
   TimerManager.ClearTimer(PingTimer);
@@ -467,7 +691,7 @@ void URedwoodClientInterface::Register(
   Payload->SetStringField(TEXT("password"), Password);
 
   SendRequest(
-    Director,
+    ERedwoodConnection::Director,
     TEXT("player:register:username"),
     Payload,
     [this, OnUpdate](const FRedwoodAnswer &Answer) {
@@ -523,6 +747,10 @@ void URedwoodClientInterface::Logout() {
 
   // They were made as the player who left
   GetRequests().EndAll();
+  EndTicket(
+    ERedwoodTicketingUpdateType::TicketError,
+    RedwoodRequestErrors::ConnectionLost
+  );
   EndRealmHandshake(TEXT("Logged out."));
 }
 
@@ -763,7 +991,7 @@ void URedwoodClientInterface::LoginWithDiscord(
   const int32 LoginId = ++LastLogin;
   TimerManager.ClearTimer(DirectorReauthenticationTimer);
   SendRequest(
-    Director,
+    ERedwoodConnection::Director,
     TEXT("player:login:discord:initialize"),
     Payload,
     [this, bRememberMe, LoginId, OnUpdate](const FRedwoodAnswer &Answer) {
@@ -845,7 +1073,7 @@ void URedwoodClientInterface::LoginWithTwitch(
   const int32 LoginId = ++LastLogin;
   TimerManager.ClearTimer(DirectorReauthenticationTimer);
   SendRequest(
-    Director,
+    ERedwoodConnection::Director,
     TEXT("player:login:twitch:initialize"),
     Payload,
     [this, bRememberMe, LoginId, OnUpdate](const FRedwoodAnswer &Answer) {
@@ -926,136 +1154,37 @@ void URedwoodClientInterface::SearchForPlayers(
   bool bIncludePartialMatches,
   FRedwoodListPlayersOutputDelegate OnOutput
 ) {
-  if (!Director.IsValid() || !Director->bIsConnected) {
-    FRedwoodListPlayersOutput Output;
-    Output.Error = TEXT("Not connected to Director.");
-    OnOutput.ExecuteIfBound(Output);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetStringField(TEXT("searchText"), UsernameOrNickname);
   Payload->SetBoolField(TEXT("includePartial"), bIncludePartialMatches);
 
-  Director->Emit(
+  SendFor<FRedwoodListPlayersOutput>(
+    ERedwoodConnection::Director,
     TEXT("director:players:search:name"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-
-      FRedwoodListPlayersOutput Output;
-
-      Output.Error = MessageObject->GetStringField(TEXT("error"));
-
-      const TArray<TSharedPtr<FJsonValue>> &Players =
-        MessageObject->GetArrayField(TEXT("players"));
-
-      for (TSharedPtr<FJsonValue> InPlayer : Players) {
-        FRedwoodPlayer OutPlayer;
-        TSharedPtr<FJsonObject> FriendObj = InPlayer->AsObject();
-        OutPlayer.PlayerId = FriendObj->GetStringField(TEXT("playerId"));
-        OutPlayer.Nickname = FriendObj->GetStringField(TEXT("nickname"));
-        OutPlayer.FriendshipState =
-          URedwoodCommonGameSubsystem::ParseFriendListType(
-            FriendObj->GetStringField(TEXT("friendshipState"))
-          );
-
-        const TSharedPtr<FJsonObject> *OnlineStateObj;
-        OutPlayer.bOnline =
-          FriendObj->TryGetObjectField(TEXT("onlineState"), OnlineStateObj);
-        if (OutPlayer.bOnline) {
-
-          const TSharedPtr<FJsonObject> *OnlineStateRealmObj;
-          OutPlayer.bPlaying =
-            (*OnlineStateObj)
-              ->TryGetObjectField(TEXT("realm"), OnlineStateRealmObj);
-
-          if (OutPlayer.bPlaying) {
-            OutPlayer.OnlineStateRealm.RealmName =
-              (*OnlineStateRealmObj)->GetStringField(TEXT("realmName"));
-            OutPlayer.OnlineStateRealm.ProxyId =
-              (*OnlineStateRealmObj)->GetStringField(TEXT("proxyId"));
-            OutPlayer.OnlineStateRealm.ZoneName =
-              (*OnlineStateRealmObj)->GetStringField(TEXT("zoneName"));
-            OutPlayer.OnlineStateRealm.ShardName =
-              (*OnlineStateRealmObj)->GetStringField(TEXT("shardName"));
-            OutPlayer.OnlineStateRealm.CharacterId =
-              (*OnlineStateRealmObj)->GetStringField(TEXT("characterId"));
-          }
-        }
-
-        Output.Players.Add(OutPlayer);
-      }
-
-      OnOutput.ExecuteIfBound(Output);
-    }
+    OnOutput,
+    ReadPlayers
   );
 }
 
 void URedwoodClientInterface::SearchForPlayerById(
   FString TargetPlayerId, FRedwoodPlayerOutputDelegate OnOutput
 ) {
-  if (!Director.IsValid() || !Director->bIsConnected) {
-    FRedwoodPlayerOutput Output;
-    Output.Error = TEXT("Not connected to Director.");
-    OnOutput.ExecuteIfBound(Output);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("id"), PlayerId);
   Payload->SetStringField(TEXT("targetPlayerId"), TargetPlayerId);
 
-  Director->Emit(
+  SendFor<FRedwoodPlayerOutput>(
+    ERedwoodConnection::Director,
     TEXT("director:players:search:id"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-
-      FRedwoodPlayerOutput Output;
-
-      Output.Error = MessageObject->GetStringField(TEXT("error"));
-
-      const TSharedPtr<FJsonObject> *PlayerObject = nullptr;
-      if (MessageObject->TryGetObjectField(TEXT("player"), PlayerObject)) {
-        FRedwoodPlayer OutPlayer;
-        OutPlayer.PlayerId = (*PlayerObject)->GetStringField(TEXT("playerId"));
-        OutPlayer.Nickname = (*PlayerObject)->GetStringField(TEXT("nickname"));
-        OutPlayer.FriendshipState =
-          URedwoodCommonGameSubsystem::ParseFriendListType(
-            (*PlayerObject)->GetStringField(TEXT("friendshipState"))
-          );
-
-        const TSharedPtr<FJsonObject> *OnlineStateObj;
-        OutPlayer.bOnline =
-          (*PlayerObject)
-            ->TryGetObjectField(TEXT("onlineState"), OnlineStateObj);
-        if (OutPlayer.bOnline) {
-
-          const TSharedPtr<FJsonObject> *OnlineStateRealmObj;
-          OutPlayer.bPlaying =
-            (*OnlineStateObj)
-              ->TryGetObjectField(TEXT("realm"), OnlineStateRealmObj);
-
-          if (OutPlayer.bPlaying) {
-            OutPlayer.OnlineStateRealm.RealmName =
-              (*OnlineStateRealmObj)->GetStringField(TEXT("realmName"));
-            OutPlayer.OnlineStateRealm.ProxyId =
-              (*OnlineStateRealmObj)->GetStringField(TEXT("proxyId"));
-            OutPlayer.OnlineStateRealm.ZoneName =
-              (*OnlineStateRealmObj)->GetStringField(TEXT("zoneName"));
-            OutPlayer.OnlineStateRealm.ShardName =
-              (*OnlineStateRealmObj)->GetStringField(TEXT("shardName"));
-            OutPlayer.OnlineStateRealm.CharacterId =
-              (*OnlineStateRealmObj)->GetStringField(TEXT("characterId"));
-          }
-        }
-
-        Output.Player = OutPlayer;
+    OnOutput,
+    [](const FJsonObject &Answer, FRedwoodPlayerOutput &Output) {
+      const TSharedPtr<FJsonObject> *Player = nullptr;
+      if (Answer.TryGetObjectField(TEXT("player"), Player)) {
+        Output.Player = ReadPlayer(**Player);
       }
-
-      OnOutput.ExecuteIfBound(Output);
     }
   );
 }
@@ -1063,13 +1192,6 @@ void URedwoodClientInterface::SearchForPlayerById(
 void URedwoodClientInterface::ListFriends(
   ERedwoodFriendListType Filter, FRedwoodListPlayersOutputDelegate OnOutput
 ) {
-  if (!Director.IsValid() || !Director->bIsConnected) {
-    FRedwoodListPlayersOutput Output;
-    Output.Error = TEXT("Not connected to Director.");
-    OnOutput.ExecuteIfBound(Output);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
 
@@ -1080,231 +1202,92 @@ void URedwoodClientInterface::ListFriends(
     Payload->SetStringField(TEXT("filter"), RW_ENUM_TO_STRING(Filter));
   }
 
-  Director->Emit(
+  SendFor<FRedwoodListPlayersOutput>(
+    ERedwoodConnection::Director,
     TEXT("director:friends:list"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-
-      FRedwoodListPlayersOutput Output;
-
-      Output.Error = MessageObject->GetStringField(TEXT("error"));
-
-      const TArray<TSharedPtr<FJsonValue>> &Players =
-        MessageObject->GetArrayField(TEXT("players"));
-
-      for (TSharedPtr<FJsonValue> InPlayer : Players) {
-        FRedwoodPlayer OutPlayer;
-        TSharedPtr<FJsonObject> FriendObj = InPlayer->AsObject();
-        OutPlayer.PlayerId = FriendObj->GetStringField(TEXT("playerId"));
-        OutPlayer.Nickname = FriendObj->GetStringField(TEXT("nickname"));
-        OutPlayer.FriendshipState =
-          URedwoodCommonGameSubsystem::ParseFriendListType(
-            FriendObj->GetStringField(TEXT("friendshipState"))
-          );
-
-        const TSharedPtr<FJsonObject> *OnlineStateObj;
-        OutPlayer.bOnline =
-          FriendObj->TryGetObjectField(TEXT("onlineState"), OnlineStateObj);
-        if (OutPlayer.bOnline) {
-
-          const TSharedPtr<FJsonObject> *OnlineStateRealmObj;
-          OutPlayer.bPlaying =
-            (*OnlineStateObj)
-              ->TryGetObjectField(TEXT("realm"), OnlineStateRealmObj);
-
-          if (OutPlayer.bPlaying) {
-            OutPlayer.OnlineStateRealm.RealmName =
-              (*OnlineStateRealmObj)->GetStringField(TEXT("realmName"));
-            OutPlayer.OnlineStateRealm.ProxyId =
-              (*OnlineStateRealmObj)->GetStringField(TEXT("proxyId"));
-            OutPlayer.OnlineStateRealm.ZoneName =
-              (*OnlineStateRealmObj)->GetStringField(TEXT("zoneName"));
-            OutPlayer.OnlineStateRealm.ShardName =
-              (*OnlineStateRealmObj)->GetStringField(TEXT("shardName"));
-            OutPlayer.OnlineStateRealm.CharacterId =
-              (*OnlineStateRealmObj)->GetStringField(TEXT("characterId"));
-          }
-        }
-
-        Output.Players.Add(OutPlayer);
-      }
-
-      OnOutput.ExecuteIfBound(Output);
-    }
+    OnOutput,
+    ReadPlayers
   );
 }
 
 void URedwoodClientInterface::RequestFriend(
   FString OtherPlayerId, FRedwoodErrorOutputDelegate OnOutput
 ) {
-  if (!Director.IsValid() || !Director->bIsConnected) {
-    FString Error = TEXT("Not connected to Director.");
-    OnOutput.ExecuteIfBound(Error);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetStringField(TEXT("friendId"), OtherPlayerId);
 
-  Director->Emit(
+  SendForError(
+    ERedwoodConnection::Director,
     TEXT("director:friends:add"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-
-      OnOutput.ExecuteIfBound(Error);
-    }
+    OnOutput
   );
 }
 
 void URedwoodClientInterface::RemoveFriend(
   FString OtherPlayerId, FRedwoodErrorOutputDelegate OnOutput
 ) {
-  if (!Director.IsValid() || !Director->bIsConnected) {
-    FString Error = TEXT("Not connected to Director.");
-    OnOutput.ExecuteIfBound(Error);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetStringField(TEXT("friendId"), OtherPlayerId);
 
-  Director->Emit(
+  SendForError(
+    ERedwoodConnection::Director,
     TEXT("director:friends:remove"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-
-      OnOutput.ExecuteIfBound(Error);
-    }
+    OnOutput
   );
 }
 
 void URedwoodClientInterface::RespondToFriendRequest(
   FString OtherPlayerId, bool bAccept, FRedwoodErrorOutputDelegate OnOutput
 ) {
-  if (!Director.IsValid() || !Director->bIsConnected) {
-    FString Error = TEXT("Not connected to Director.");
-    OnOutput.ExecuteIfBound(Error);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetStringField(TEXT("friendId"), OtherPlayerId);
   Payload->SetBoolField(TEXT("accept"), bAccept);
 
-  Director->Emit(
+  SendForError(
+    ERedwoodConnection::Director,
     TEXT("director:friends:respond-request"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-
-      OnOutput.ExecuteIfBound(Error);
-    }
+    OnOutput
   );
 }
 
 void URedwoodClientInterface::SetPlayerBlocked(
   FString OtherPlayerId, bool bBlocked, FRedwoodErrorOutputDelegate OnOutput
 ) {
-  if (!Director.IsValid() || !Director->bIsConnected) {
-    FString Error = TEXT("Not connected to Director.");
-    OnOutput.ExecuteIfBound(Error);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetStringField(TEXT("friendId"), OtherPlayerId);
   Payload->SetBoolField(TEXT("block"), bBlocked);
 
-  Director->Emit(
+  SendForError(
+    ERedwoodConnection::Director,
     TEXT("director:friends:block"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-
-      OnOutput.ExecuteIfBound(Error);
-    }
+    OnOutput
   );
 }
 
 void URedwoodClientInterface::ListRealmContacts(
   FRedwoodListRealmContactsOutputDelegate OnOutput
 ) {
-  if (!Realm.IsValid() || !Realm->bIsConnected) {
-    FRedwoodListRealmContactsOutput Output;
-    Output.Error = TEXT("Not connected to Realm.");
-    OnOutput.ExecuteIfBound(Output);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetStringField(TEXT("characterId"), SelectedCharacterId);
 
-  Realm->Emit(
+  SendFor<FRedwoodListRealmContactsOutput>(
+    ERedwoodConnection::Realm,
     TEXT("realm:contacts:list"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-
-      FRedwoodListRealmContactsOutput Output;
-
-      Output.Error = MessageObject->GetStringField(TEXT("error"));
-
-      if (Output.Error.IsEmpty()) {
-        const TArray<TSharedPtr<FJsonValue>> *ContactsArray;
-        if (MessageObject->TryGetArrayField(TEXT("contacts"), ContactsArray)) {
-          for (const TSharedPtr<FJsonValue> &ContactValue : *ContactsArray) {
-            TSharedPtr<FJsonObject> ContactInfoObject =
-              ContactValue->AsObject();
-
-            FRedwoodRealmContact Contact;
-            Contact.CharacterId =
-              ContactInfoObject->GetStringField(TEXT("characterId"));
-            Contact.CharacterName =
-              ContactInfoObject->GetStringField(TEXT("characterName"));
-            Contact.Description =
-              ContactInfoObject->GetStringField(TEXT("description"));
-
-            Output.Contacts.Add(Contact);
-          }
-        }
-
-        if (MessageObject->TryGetArrayField(
-              TEXT("blockedContacts"), ContactsArray
-            )) {
-          for (const TSharedPtr<FJsonValue> &ContactValue : *ContactsArray) {
-            TSharedPtr<FJsonObject> ContactInfoObject =
-              ContactValue->AsObject();
-
-            FRedwoodRealmContact Contact;
-            Contact.CharacterId =
-              ContactInfoObject->GetStringField(TEXT("characterId"));
-            Contact.CharacterName =
-              ContactInfoObject->GetStringField(TEXT("characterName"));
-            Contact.Description =
-              ContactInfoObject->GetStringField(TEXT("description"));
-
-            Output.BlockedContacts.Add(Contact);
-          }
-        }
-      }
-
-      OnOutput.ExecuteIfBound(Output);
+    OnOutput,
+    [](const FJsonObject &Answer, FRedwoodListRealmContactsOutput &Output) {
+      Output.Contacts = ReadContacts(Answer, TEXT("contacts"));
+      Output.BlockedContacts = ReadContacts(Answer, TEXT("blockedContacts"));
     }
   );
 }
@@ -1312,97 +1295,43 @@ void URedwoodClientInterface::ListRealmContacts(
 void URedwoodClientInterface::AddRealmContact(
   FString OtherCharacterId, bool bBlocked, FRedwoodErrorOutputDelegate OnOutput
 ) {
-  if (!Realm.IsValid() || !Realm->bIsConnected) {
-    FString Error = TEXT("Not connected to Realm.");
-    OnOutput.ExecuteIfBound(Error);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetStringField(TEXT("characterId"), SelectedCharacterId);
   Payload->SetStringField(TEXT("targetCharacterId"), OtherCharacterId);
   Payload->SetBoolField(TEXT("blocked"), bBlocked);
 
-  Realm->Emit(
-    TEXT("realm:contacts:add"),
-    Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-
-      OnOutput.ExecuteIfBound(Error);
-    }
+  SendForError(
+    ERedwoodConnection::Realm, TEXT("realm:contacts:add"), Payload, OnOutput
   );
 }
 
 void URedwoodClientInterface::RemoveRealmContact(
   FString OtherCharacterId, FRedwoodErrorOutputDelegate OnOutput
 ) {
-  if (!Realm.IsValid() || !Realm->bIsConnected) {
-    FString Error = TEXT("Not connected to Realm.");
-    OnOutput.ExecuteIfBound(Error);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetStringField(TEXT("characterId"), SelectedCharacterId);
   Payload->SetStringField(TEXT("targetCharacterId"), OtherCharacterId);
 
-  Realm->Emit(
-    TEXT("realm:contacts:remove"),
-    Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-
-      OnOutput.ExecuteIfBound(Error);
-    }
+  SendForError(
+    ERedwoodConnection::Realm, TEXT("realm:contacts:remove"), Payload, OnOutput
   );
 }
 
 void URedwoodClientInterface::ListGuilds(
   bool bOnlyPlayersGuilds, FRedwoodListGuildsOutputDelegate OnOutput
 ) {
-  if (!Director.IsValid() || !Director->bIsConnected) {
-    FRedwoodListGuildsOutput Output;
-    Output.Error = TEXT("Not connected to Director.");
-    OnOutput.ExecuteIfBound(Output);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetBoolField(TEXT("onlyPlayersGuilds"), bOnlyPlayersGuilds);
 
-  Director->Emit(
+  SendFor<FRedwoodListGuildsOutput>(
+    ERedwoodConnection::Director,
     TEXT("director:guilds:list"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-
-      FRedwoodListGuildsOutput Output;
-
-      Output.Error = MessageObject->GetStringField(TEXT("error"));
-
-      if (Output.Error.IsEmpty()) {
-        const TArray<TSharedPtr<FJsonValue>> *GuildsArray;
-        if (MessageObject->TryGetArrayField(TEXT("guilds"), GuildsArray)) {
-          for (const TSharedPtr<FJsonValue> &GuildValue : *GuildsArray) {
-            TSharedPtr<FJsonObject> GuildInfoObject = GuildValue->AsObject();
-
-            Output.Guilds.Add(
-              URedwoodCommonGameSubsystem::ParseGuildInfo(GuildInfoObject)
-            );
-          }
-        }
-      }
-
-      OnOutput.ExecuteIfBound(Output);
-    }
+    OnOutput,
+    ReadGuilds
   );
 }
 
@@ -1411,223 +1340,109 @@ void URedwoodClientInterface::SearchForGuilds(
   bool bIncludePartialMatches,
   FRedwoodListGuildsOutputDelegate OnOutput
 ) {
-  if (!Director.IsValid() || !Director->bIsConnected) {
-    FRedwoodListGuildsOutput Output;
-    Output.Error = TEXT("Not connected to Director.");
-    OnOutput.ExecuteIfBound(Output);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetStringField(TEXT("searchText"), SearchText);
   Payload->SetBoolField(TEXT("includePartial"), bIncludePartialMatches);
 
-  Director->Emit(
+  SendFor<FRedwoodListGuildsOutput>(
+    ERedwoodConnection::Director,
     TEXT("director:guilds:search"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-
-      FRedwoodListGuildsOutput Output;
-
-      Output.Error = MessageObject->GetStringField(TEXT("error"));
-
-      if (Output.Error.IsEmpty()) {
-        const TArray<TSharedPtr<FJsonValue>> *GuildsArray;
-        if (MessageObject->TryGetArrayField(TEXT("guilds"), GuildsArray)) {
-          for (const TSharedPtr<FJsonValue> &GuildValue : *GuildsArray) {
-            TSharedPtr<FJsonObject> GuildInfoObject = GuildValue->AsObject();
-
-            Output.Guilds.Add(
-              URedwoodCommonGameSubsystem::ParseGuildInfo(GuildInfoObject)
-            );
-          }
-        }
-      }
-
-      OnOutput.ExecuteIfBound(Output);
-    }
+    OnOutput,
+    ReadGuilds
   );
 }
 
 void URedwoodClientInterface::GetGuild(
   FString GuildId, FRedwoodGetGuildOutputDelegate OnOutput
 ) {
-  if (!Director.IsValid() || !Director->bIsConnected) {
-    FRedwoodGetGuildOutput Output;
-    Output.Error = TEXT("Not connected to Director.");
-    OnOutput.ExecuteIfBound(Output);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetStringField(TEXT("guildId"), GuildId);
 
-  Director->Emit(
+  SendFor<FRedwoodGetGuildOutput>(
+    ERedwoodConnection::Director,
     TEXT("director:guilds:get"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-
-      FRedwoodGetGuildOutput Output;
-
-      Output.Error = MessageObject->GetStringField(TEXT("error"));
-
-      if (Output.Error.IsEmpty()) {
-        TSharedPtr<FJsonObject> GuildObject =
-          MessageObject->GetObjectField(TEXT("guild"));
-        if (GuildObject) {
-          Output.Guild =
-            URedwoodCommonGameSubsystem::ParseGuildInfo(GuildObject);
-        }
-      }
-
-      OnOutput.ExecuteIfBound(Output);
-    }
+    OnOutput,
+    ReadGuild
   );
 }
 
 void URedwoodClientInterface::GetSelectedGuild(
   FRedwoodGetGuildOutputDelegate OnOutput
 ) {
-  if (!Director.IsValid() || !Director->bIsConnected) {
-    FRedwoodGetGuildOutput Output;
-    Output.Error = TEXT("Not connected to Director.");
-    OnOutput.ExecuteIfBound(Output);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
 
-  Director->Emit(
+  SendFor<FRedwoodGetGuildOutput>(
+    ERedwoodConnection::Director,
     TEXT("director:guilds:selected:get"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-
-      FRedwoodGetGuildOutput Output;
-
-      Output.Error = MessageObject->GetStringField(TEXT("error"));
-
-      if (Output.Error.IsEmpty()) {
-        TSharedPtr<FJsonObject> GuildObject =
-          MessageObject->GetObjectField(TEXT("guild"));
-        if (GuildObject) {
-          Output.Guild =
-            URedwoodCommonGameSubsystem::ParseGuildInfo(GuildObject);
-        }
-      }
-
-      OnOutput.ExecuteIfBound(Output);
-    }
+    OnOutput,
+    ReadGuild
   );
 }
 
 void URedwoodClientInterface::SetSelectedGuild(
   FString GuildId, FRedwoodErrorOutputDelegate OnOutput
 ) {
-  if (!Director.IsValid() || !Director->bIsConnected) {
-    FString Error = TEXT("Not connected to Director.");
-    OnOutput.ExecuteIfBound(Error);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetStringField(TEXT("guildId"), GuildId);
 
-  Director->Emit(
+  SendForError(
+    ERedwoodConnection::Director,
     TEXT("director:guilds:selected:set"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-
-      OnOutput.ExecuteIfBound(Error);
-    }
+    OnOutput
   );
 }
 
 void URedwoodClientInterface::JoinGuild(
   FString GuildId, FRedwoodErrorOutputDelegate OnOutput
 ) {
-  if (!Director.IsValid() || !Director->bIsConnected) {
-    FString Error = TEXT("Not connected to Director.");
-    OnOutput.ExecuteIfBound(Error);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetStringField(TEXT("guildId"), GuildId);
 
-  Director->Emit(
+  SendForError(
+    ERedwoodConnection::Director,
     TEXT("director:guilds:membership:join"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-
-      OnOutput.ExecuteIfBound(Error);
-    }
+    OnOutput
   );
 }
 
 void URedwoodClientInterface::InviteToGuild(
   FString GuildId, FString TargetId, FRedwoodErrorOutputDelegate OnOutput
 ) {
-  if (!Director.IsValid() || !Director->bIsConnected) {
-    FString Error = TEXT("Not connected to Director.");
-    OnOutput.ExecuteIfBound(Error);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetStringField(TEXT("guildId"), GuildId);
   Payload->SetStringField(TEXT("targetId"), TargetId);
 
-  Director->Emit(
+  SendForError(
+    ERedwoodConnection::Director,
     TEXT("director:guilds:membership:invite"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-
-      OnOutput.ExecuteIfBound(Error);
-    }
+    OnOutput
   );
 }
 
 void URedwoodClientInterface::LeaveGuild(
   FString GuildId, FRedwoodErrorOutputDelegate OnOutput
 ) {
-  if (!Director.IsValid() || !Director->bIsConnected) {
-    FString Error = TEXT("Not connected to Director.");
-    OnOutput.ExecuteIfBound(Error);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetStringField(TEXT("guildId"), GuildId);
 
-  Director->Emit(
+  SendForError(
+    ERedwoodConnection::Director,
     TEXT("director:guilds:membership:leave"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-
-      OnOutput.ExecuteIfBound(Error);
-    }
+    OnOutput
   );
 }
 
@@ -1636,13 +1451,6 @@ void URedwoodClientInterface::ListGuildMembers(
   ERedwoodGuildAndAllianceMemberState State,
   FRedwoodListGuildMembersOutputDelegate OnOutput
 ) {
-  if (!Director.IsValid() || !Director->bIsConnected) {
-    FRedwoodListGuildMembersOutput Output;
-    Output.Error = TEXT("Not connected to Director.");
-    OnOutput.ExecuteIfBound(Output);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetStringField(TEXT("guildId"), GuildId);
@@ -1651,41 +1459,29 @@ void URedwoodClientInterface::ListGuildMembers(
     URedwoodCommonGameSubsystem::SerializeGuildAndAllianceMemberState(State)
   );
 
-  Director->Emit(
+  SendFor<FRedwoodListGuildMembersOutput>(
+    ERedwoodConnection::Director,
     TEXT("director:guilds:membership:list"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-
-      FRedwoodListGuildMembersOutput Output;
-
-      Output.Error = MessageObject->GetStringField(TEXT("error"));
-
-      const TArray<TSharedPtr<FJsonValue>> &Members =
-        MessageObject->GetArrayField(TEXT("members"));
-
-      for (TSharedPtr<FJsonValue> InMember : Members) {
-        FRedwoodGuildPlayerMembership OutMember;
-        TSharedPtr<FJsonObject> MemberObj = InMember->AsObject();
-        if (!MemberObj.IsValid()) {
-          continue; // skip invalid members
+    OnOutput,
+    [](const FJsonObject &Answer, FRedwoodListGuildMembersOutput &Output) {
+      for (const TSharedPtr<FJsonValue> &Value :
+           ReadArray(Answer, TEXT("members"))) {
+        const TSharedPtr<FJsonObject> Member = Value->AsObject();
+        const TSharedPtr<FJsonObject> *Player = nullptr;
+        if (!Member.IsValid() ||
+            !Member->TryGetObjectField(TEXT("player"), Player)) {
+          continue;
         }
-        TSharedPtr<FJsonObject> PlayerObj =
-          MemberObj->GetObjectField(TEXT("player"));
-        if (!PlayerObj.IsValid()) {
-          continue; // skip members without player info
-        }
-        OutMember.Player.Id = PlayerObj->GetStringField(TEXT("id"));
-        OutMember.Player.Name = PlayerObj->GetStringField(TEXT("name"));
+        FRedwoodGuildPlayerMembership &OutMember =
+          Output.Members.AddDefaulted_GetRef();
+        OutMember.Player.Id = (*Player)->GetStringField(TEXT("id"));
+        OutMember.Player.Name = (*Player)->GetStringField(TEXT("name"));
         OutMember.PlayerState =
           URedwoodCommonGameSubsystem::ParseGuildAndAllianceMemberState(
-            MemberObj->GetStringField(TEXT("playerState"))
+            Member->GetStringField(TEXT("playerState"))
           );
-
-        Output.Members.Add(OutMember);
       }
-
-      OnOutput.ExecuteIfBound(Output);
     }
   );
 }
@@ -1698,13 +1494,6 @@ void URedwoodClientInterface::CreateGuild(
   bool bMembershipPublic,
   FRedwoodCreateGuildOutputDelegate OnOutput
 ) {
-  if (!Director.IsValid() || !Director->bIsConnected) {
-    FRedwoodCreateGuildOutput Output;
-    Output.Error = TEXT("Not connected to Director.");
-    OnOutput.ExecuteIfBound(Output);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetStringField(TEXT("name"), GuildName);
@@ -1716,18 +1505,13 @@ void URedwoodClientInterface::CreateGuild(
   Payload->SetBoolField(TEXT("listed"), bListed);
   Payload->SetBoolField(TEXT("membershipPublic"), bMembershipPublic);
 
-  Director->Emit(
+  SendFor<FRedwoodCreateGuildOutput>(
+    ERedwoodConnection::Director,
     TEXT("director:guilds:admin:create"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-
-      FRedwoodCreateGuildOutput Output;
-
-      Output.Error = MessageObject->GetStringField(TEXT("error"));
-      MessageObject->TryGetStringField(TEXT("guildId"), Output.GuildId);
-
-      OnOutput.ExecuteIfBound(Output);
+    OnOutput,
+    [](const FJsonObject &Answer, FRedwoodCreateGuildOutput &Output) {
+      Answer.TryGetStringField(TEXT("guildId"), Output.GuildId);
     }
   );
 }
@@ -1741,12 +1525,6 @@ void URedwoodClientInterface::UpdateGuild(
   bool bMembershipPublic,
   FRedwoodErrorOutputDelegate OnOutput
 ) {
-  if (!Director.IsValid() || !Director->bIsConnected) {
-    FString Error = TEXT("Not connected to Director.");
-    OnOutput.ExecuteIfBound(Error);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetStringField(TEXT("guildId"), GuildId);
@@ -1759,72 +1537,45 @@ void URedwoodClientInterface::UpdateGuild(
   Payload->SetBoolField(TEXT("listed"), bListed);
   Payload->SetBoolField(TEXT("membershipPublic"), bMembershipPublic);
 
-  Director->Emit(
+  SendForError(
+    ERedwoodConnection::Director,
     TEXT("director:guilds:admin:update"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-
-      OnOutput.ExecuteIfBound(Error);
-    }
+    OnOutput
   );
 }
 
 void URedwoodClientInterface::KickPlayerFromGuild(
   FString GuildId, FString TargetId, FRedwoodErrorOutputDelegate OnOutput
 ) {
-  if (!Director.IsValid() || !Director->bIsConnected) {
-    FString Error = TEXT("Not connected to Director.");
-    OnOutput.ExecuteIfBound(Error);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetStringField(TEXT("guildId"), GuildId);
   Payload->SetStringField(TEXT("targetId"), TargetId);
   Payload->SetBoolField(TEXT("ban"), false);
 
-  Director->Emit(
+  SendForError(
+    ERedwoodConnection::Director,
     TEXT("director:guilds:admin:kick"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-
-      OnOutput.ExecuteIfBound(Error);
-    }
+    OnOutput
   );
 }
 
 void URedwoodClientInterface::BanPlayerFromGuild(
   FString GuildId, FString TargetId, FRedwoodErrorOutputDelegate OnOutput
 ) {
-  if (!Director.IsValid() || !Director->bIsConnected) {
-    FString Error = TEXT("Not connected to Director.");
-    OnOutput.ExecuteIfBound(Error);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetStringField(TEXT("guildId"), GuildId);
   Payload->SetStringField(TEXT("targetId"), TargetId);
   Payload->SetBoolField(TEXT("ban"), true);
 
-  Director->Emit(
+  SendForError(
+    ERedwoodConnection::Director,
     TEXT("director:guilds:admin:kick"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-
-      OnOutput.ExecuteIfBound(Error);
-    }
+    OnOutput
   );
 }
 
@@ -1837,106 +1588,48 @@ void URedwoodClientInterface::UnbanPlayerFromGuild(
 void URedwoodClientInterface::PromotePlayerToGuildAdmin(
   FString GuildId, FString TargetId, FRedwoodErrorOutputDelegate OnOutput
 ) {
-  if (!Director.IsValid() || !Director->bIsConnected) {
-    FString Error = TEXT("Not connected to Director.");
-    OnOutput.ExecuteIfBound(Error);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetStringField(TEXT("guildId"), GuildId);
   Payload->SetStringField(TEXT("targetId"), TargetId);
 
-  Director->Emit(
+  SendForError(
+    ERedwoodConnection::Director,
     TEXT("director:guilds:admin:promote"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-
-      OnOutput.ExecuteIfBound(Error);
-    }
+    OnOutput
   );
 }
 
 void URedwoodClientInterface::DemotePlayerFromGuildAdmin(
   FString GuildId, FString TargetId, FRedwoodErrorOutputDelegate OnOutput
 ) {
-  if (!Director.IsValid() || !Director->bIsConnected) {
-    FString Error = TEXT("Not connected to Director.");
-    OnOutput.ExecuteIfBound(Error);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetStringField(TEXT("guildId"), GuildId);
   Payload->SetStringField(TEXT("targetId"), TargetId);
 
-  Director->Emit(
+  SendForError(
+    ERedwoodConnection::Director,
     TEXT("director:guilds:admin:demote"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-
-      OnOutput.ExecuteIfBound(Error);
-    }
+    OnOutput
   );
 }
 
 void URedwoodClientInterface::ListAlliances(
   FString GuildIdFilter, FRedwoodListAlliancesOutputDelegate OnOutput
 ) {
-  if (!Director.IsValid() || !Director->bIsConnected) {
-    FRedwoodListAlliancesOutput Output;
-    Output.Error = TEXT("Not connected to Director.");
-    OnOutput.ExecuteIfBound(Output);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetStringField(TEXT("guildIdFilter"), GuildIdFilter);
 
-  Director->Emit(
+  SendFor<FRedwoodListAlliancesOutput>(
+    ERedwoodConnection::Director,
     TEXT("director:guilds:alliances:list"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-
-      FRedwoodListAlliancesOutput Output;
-
-      Output.Error = MessageObject->GetStringField(TEXT("error"));
-
-      const TArray<TSharedPtr<FJsonValue>> &Alliances =
-        MessageObject->GetArrayField(TEXT("alliances"));
-
-      for (TSharedPtr<FJsonValue> InAlliance : Alliances) {
-        TSharedPtr<FJsonObject> AllianceObj = InAlliance->AsObject();
-
-        Output.Alliances.Add(
-          URedwoodCommonGameSubsystem::ParseAlliance(AllianceObj)
-        );
-      }
-
-      // check if guildStates is not null
-      const TArray<TSharedPtr<FJsonValue>> *GuildStates;
-      if (MessageObject->TryGetArrayField(TEXT("guildStates"), GuildStates)) {
-        for (const TSharedPtr<FJsonValue> &InState : *GuildStates) {
-          Output.GuildStates.Add(
-            URedwoodCommonGameSubsystem::ParseGuildAndAllianceMemberState(
-              InState->AsString()
-            )
-          );
-        }
-      }
-
-      OnOutput.ExecuteIfBound(Output);
-    }
+    OnOutput,
+    ReadAlliances
   );
 }
 
@@ -1945,66 +1638,32 @@ void URedwoodClientInterface::SearchForAlliances(
   bool bIncludePartialMatches,
   FRedwoodListAlliancesOutputDelegate OnOutput
 ) {
-  if (!Director.IsValid() || !Director->bIsConnected) {
-    FRedwoodListAlliancesOutput Output;
-    Output.Error = TEXT("Not connected to Director.");
-    OnOutput.ExecuteIfBound(Output);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetStringField(TEXT("searchText"), SearchText);
   Payload->SetBoolField(TEXT("includePartial"), bIncludePartialMatches);
 
-  Director->Emit(
+  SendFor<FRedwoodListAlliancesOutput>(
+    ERedwoodConnection::Director,
     TEXT("director:guilds:alliances:search"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-
-      FRedwoodListAlliancesOutput Output;
-
-      Output.Error = MessageObject->GetStringField(TEXT("error"));
-
-      const TArray<TSharedPtr<FJsonValue>> &Alliances =
-        MessageObject->GetArrayField(TEXT("alliances"));
-
-      for (TSharedPtr<FJsonValue> InAlliance : Alliances) {
-        TSharedPtr<FJsonObject> AllianceObj = InAlliance->AsObject();
-
-        Output.Alliances.Add(
-          URedwoodCommonGameSubsystem::ParseAlliance(AllianceObj)
-        );
-      }
-
-      OnOutput.ExecuteIfBound(Output);
-    }
+    OnOutput,
+    ReadAlliances
   );
 }
 
 void URedwoodClientInterface::CanAdminAlliance(
   FString AllianceId, FRedwoodErrorOutputDelegate OnOutput
 ) {
-  if (!Director.IsValid() || !Director->bIsConnected) {
-    OnOutput.ExecuteIfBound(TEXT("Not connected to Director."));
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetStringField(TEXT("allianceId"), AllianceId);
 
-  Director->Emit(
+  SendForError(
+    ERedwoodConnection::Director,
     TEXT("director:guilds:alliances:admin:has-admin-privileges"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-
-      OnOutput.ExecuteIfBound(Error);
-    }
+    OnOutput
   );
 }
 
@@ -2014,31 +1673,19 @@ void URedwoodClientInterface::CreateAlliance(
   bool bInviteOnly,
   FRedwoodCreateAllianceOutputDelegate OnOutput
 ) {
-  if (!Director.IsValid() || !Director->bIsConnected) {
-    FRedwoodCreateAllianceOutput Output;
-    Output.Error = TEXT("Not connected to Director.");
-    OnOutput.ExecuteIfBound(Output);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetStringField(TEXT("guildId"), GuildId);
   Payload->SetStringField(TEXT("name"), AllianceName);
   Payload->SetBoolField(TEXT("inviteOnly"), bInviteOnly);
 
-  Director->Emit(
+  SendFor<FRedwoodCreateAllianceOutput>(
+    ERedwoodConnection::Director,
     TEXT("director:guilds:alliances:admin:create"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-
-      FRedwoodCreateAllianceOutput Output;
-
-      Output.Error = MessageObject->GetStringField(TEXT("error"));
-      MessageObject->TryGetStringField(TEXT("allianceId"), Output.AllianceId);
-
-      OnOutput.ExecuteIfBound(Output);
+    OnOutput,
+    [](const FJsonObject &Answer, FRedwoodCreateAllianceOutput &Output) {
+      Answer.TryGetStringField(TEXT("allianceId"), Output.AllianceId);
     }
   );
 }
@@ -2049,84 +1696,51 @@ void URedwoodClientInterface::UpdateAlliance(
   bool bInviteOnly,
   FRedwoodErrorOutputDelegate OnOutput
 ) {
-  if (!Director.IsValid() || !Director->bIsConnected) {
-    FString Error = TEXT("Not connected to Director.");
-    OnOutput.ExecuteIfBound(Error);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetStringField(TEXT("allianceId"), AllianceId);
   Payload->SetStringField(TEXT("name"), AllianceName);
   Payload->SetBoolField(TEXT("inviteOnly"), bInviteOnly);
 
-  Director->Emit(
+  SendForError(
+    ERedwoodConnection::Director,
     TEXT("director:guilds:alliances:admin:update"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-
-      OnOutput.ExecuteIfBound(Error);
-    }
+    OnOutput
   );
 }
 
 void URedwoodClientInterface::KickGuildFromAlliance(
   FString AllianceId, FString GuildId, FRedwoodErrorOutputDelegate OnOutput
 ) {
-  if (!Director.IsValid() || !Director->bIsConnected) {
-    FString Error = TEXT("Not connected to Director.");
-    OnOutput.ExecuteIfBound(Error);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetStringField(TEXT("allianceId"), AllianceId);
   Payload->SetStringField(TEXT("targetGuildId"), GuildId);
   Payload->SetBoolField(TEXT("ban"), false);
 
-  Director->Emit(
+  SendForError(
+    ERedwoodConnection::Director,
     TEXT("director:guilds:alliances:admin:kick"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-
-      OnOutput.ExecuteIfBound(Error);
-    }
+    OnOutput
   );
 }
 
 void URedwoodClientInterface::BanGuildFromAlliance(
   FString AllianceId, FString GuildId, FRedwoodErrorOutputDelegate OnOutput
 ) {
-  if (!Director.IsValid() || !Director->bIsConnected) {
-    FString Error = TEXT("Not connected to Director.");
-    OnOutput.ExecuteIfBound(Error);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetStringField(TEXT("allianceId"), AllianceId);
-  Payload->SetStringField(TEXT("guildId"), GuildId);
+  Payload->SetStringField(TEXT("targetGuildId"), GuildId);
   Payload->SetBoolField(TEXT("ban"), true);
 
-  Director->Emit(
+  SendForError(
+    ERedwoodConnection::Director,
     TEXT("director:guilds:alliances:admin:kick"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-
-      OnOutput.ExecuteIfBound(Error);
-    }
+    OnOutput
   );
 }
 
@@ -2141,13 +1755,6 @@ void URedwoodClientInterface::ListAllianceGuilds(
   ERedwoodGuildAndAllianceMemberState State,
   FRedwoodListAllianceGuildsOutputDelegate OnOutput
 ) {
-  if (!Director.IsValid() || !Director->bIsConnected) {
-    FRedwoodListAllianceGuildsOutput Output;
-    Output.Error = TEXT("Not connected to Director.");
-    OnOutput.ExecuteIfBound(Output);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetStringField(TEXT("allianceId"), AllianceId);
@@ -2156,41 +1763,28 @@ void URedwoodClientInterface::ListAllianceGuilds(
     URedwoodCommonGameSubsystem::SerializeGuildAndAllianceMemberState(State)
   );
 
-  Director->Emit(
+  SendFor<FRedwoodListAllianceGuildsOutput>(
+    ERedwoodConnection::Director,
     TEXT("director:guilds:alliances:membership:list"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-
-      FRedwoodListAllianceGuildsOutput Output;
-
-      Output.Error = MessageObject->GetStringField(TEXT("error"));
-
-      const TArray<TSharedPtr<FJsonValue>> &Guilds =
-        MessageObject->GetArrayField(TEXT("guilds"));
-
-      for (TSharedPtr<FJsonValue> InGuild : Guilds) {
-        FRedwoodAllianceGuildMembership OutGuild;
-        TSharedPtr<FJsonObject> GuildMembershipObj = InGuild->AsObject();
-        if (!GuildMembershipObj.IsValid()) {
-          continue; // skip invalid guilds
+    OnOutput,
+    [](const FJsonObject &Answer, FRedwoodListAllianceGuildsOutput &Output) {
+      for (const TSharedPtr<FJsonValue> &Value :
+           ReadArray(Answer, TEXT("guilds"))) {
+        const TSharedPtr<FJsonObject> Membership = Value->AsObject();
+        const TSharedPtr<FJsonObject> *Guild = nullptr;
+        if (!Membership.IsValid() ||
+            !Membership->TryGetObjectField(TEXT("guild"), Guild)) {
+          continue;
         }
-        TSharedPtr<FJsonObject> GuildObj =
-          GuildMembershipObj->GetObjectField(TEXT("guild"));
-        if (!GuildObj.IsValid()) {
-          continue; // skip guilds without player info
-        }
-        OutGuild.Guild = URedwoodCommonGameSubsystem::ParseGuild(GuildObj);
-
+        FRedwoodAllianceGuildMembership &OutGuild =
+          Output.Guilds.AddDefaulted_GetRef();
+        OutGuild.Guild = URedwoodCommonGameSubsystem::ParseGuild(*Guild);
         OutGuild.GuildState =
           URedwoodCommonGameSubsystem::ParseGuildAndAllianceMemberState(
-            GuildMembershipObj->GetStringField(TEXT("guildState"))
+            Membership->GetStringField(TEXT("guildState"))
           );
-
-        Output.Guilds.Add(OutGuild);
       }
-
-      OnOutput.ExecuteIfBound(Output);
     }
   );
 }
@@ -2198,127 +1792,81 @@ void URedwoodClientInterface::ListAllianceGuilds(
 void URedwoodClientInterface::JoinAlliance(
   FString AllianceId, FString GuildId, FRedwoodErrorOutputDelegate OnOutput
 ) {
-  if (!Director.IsValid() || !Director->bIsConnected) {
-    FString Error = TEXT("Not connected to Director.");
-    OnOutput.ExecuteIfBound(Error);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetStringField(TEXT("allianceId"), AllianceId);
   Payload->SetStringField(TEXT("guildId"), GuildId);
 
-  Director->Emit(
+  SendForError(
+    ERedwoodConnection::Director,
     TEXT("director:guilds:alliances:membership:join"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-
-      OnOutput.ExecuteIfBound(Error);
-    }
+    OnOutput
   );
 }
 
 void URedwoodClientInterface::LeaveAlliance(
   FString AllianceId, FString GuildId, FRedwoodErrorOutputDelegate OnOutput
 ) {
-  if (!Director.IsValid() || !Director->bIsConnected) {
-    FString Error = TEXT("Not connected to Director.");
-    OnOutput.ExecuteIfBound(Error);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetStringField(TEXT("allianceId"), AllianceId);
   Payload->SetStringField(TEXT("guildId"), GuildId);
 
-  Director->Emit(
+  SendForError(
+    ERedwoodConnection::Director,
     TEXT("director:guilds:alliances:membership:leave"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-
-      OnOutput.ExecuteIfBound(Error);
-    }
+    OnOutput
   );
 }
 
 void URedwoodClientInterface::InviteGuildToAlliance(
   FString AllianceId, FString GuildId, FRedwoodErrorOutputDelegate OnOutput
 ) {
-  if (!Director.IsValid() || !Director->bIsConnected) {
-    FString Error = TEXT("Not connected to Director.");
-    OnOutput.ExecuteIfBound(Error);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetStringField(TEXT("allianceId"), AllianceId);
   Payload->SetStringField(TEXT("targetGuildId"), GuildId);
 
-  Director->Emit(
+  SendForError(
+    ERedwoodConnection::Director,
     TEXT("director:guilds:alliances:membership:invite"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-
-      OnOutput.ExecuteIfBound(Error);
-    }
+    OnOutput
   );
 }
 
 void URedwoodClientInterface::ListRealms(
   FRedwoodListRealmsOutputDelegate OnOutput
 ) {
-  if (!Director.IsValid() || !Director->bIsConnected) {
-    FRedwoodListRealmsOutput Output;
-    Output.Error = TEXT("Not connected to Director.");
-    OnOutput.ExecuteIfBound(Output);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
 
-  Director->Emit(TEXT("realm:list"), Payload, [this, OnOutput](auto Response) {
-    TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-
-    FRedwoodListRealmsOutput Output;
-
-    Output.Error = MessageObject->GetStringField(TEXT("error"));
-
-    const TArray<TSharedPtr<FJsonValue>> &Realms =
-      MessageObject->GetArrayField(TEXT("realms"));
-
-    for (TSharedPtr<FJsonValue> InRealm : Realms) {
-      FRedwoodRealm OutRealm;
-      TSharedPtr<FJsonObject> RealmObj = InRealm->AsObject();
-      OutRealm.Id = RealmObj->GetStringField(TEXT("id"));
-      FDateTime::ParseIso8601(
-        *RealmObj->GetStringField(TEXT("createdAt")), OutRealm.CreatedAt
-      );
-      FDateTime::ParseIso8601(
-        *RealmObj->GetStringField(TEXT("updatedAt")), OutRealm.UpdatedAt
-      );
-      OutRealm.Name = RealmObj->GetStringField(TEXT("name"));
-      OutRealm.Uri = RealmObj->GetStringField(TEXT("uri"));
-      OutRealm.bListed = RealmObj->GetBoolField(TEXT("listed"));
-      OutRealm.Secret = RealmObj->GetStringField(TEXT("secret"));
-
-      Output.Realms.Add(OutRealm);
+  SendFor<FRedwoodListRealmsOutput>(
+    ERedwoodConnection::Director,
+    TEXT("realm:list"),
+    Payload,
+    OnOutput,
+    [](const FJsonObject &Answer, FRedwoodListRealmsOutput &Output) {
+      for (const TSharedPtr<FJsonValue> &Value :
+           ReadArray(Answer, TEXT("realms"))) {
+        const TSharedPtr<FJsonObject> RealmObj = Value->AsObject();
+        FRedwoodRealm &OutRealm = Output.Realms.AddDefaulted_GetRef();
+        OutRealm.Id = RealmObj->GetStringField(TEXT("id"));
+        FDateTime::ParseIso8601(
+          *RealmObj->GetStringField(TEXT("createdAt")), OutRealm.CreatedAt
+        );
+        FDateTime::ParseIso8601(
+          *RealmObj->GetStringField(TEXT("updatedAt")), OutRealm.UpdatedAt
+        );
+        OutRealm.Name = RealmObj->GetStringField(TEXT("name"));
+        OutRealm.Uri = RealmObj->GetStringField(TEXT("uri"));
+        OutRealm.bListed = RealmObj->GetBoolField(TEXT("listed"));
+        OutRealm.Secret = RealmObj->GetStringField(TEXT("secret"));
+      }
     }
-
-    OnOutput.ExecuteIfBound(Output);
-  });
+  );
 }
 
 void URedwoodClientInterface::InitializeConnectionForFirstRealm(
@@ -2377,14 +1925,17 @@ void URedwoodClientInterface::InitiateRealmHandshake(
   const int32 Handshake = ++LastRealmHandshake;
   // Otherwise its events would still arrive
   CloseConnection(Realm);
+  EndTicket(
+    ERedwoodTicketingUpdateType::TicketError,
+    RedwoodRequestErrors::ConnectionLost
+  );
 
-  if (Previous.IsBound()) {
-    FRedwoodSocketConnected Output;
-    Output.Error = TEXT("Another realm connection was started.");
-    Previous.ExecuteIfBound(Output);
-    if (Handshake != LastRealmHandshake) {
-      return;
-    }
+  FRedwoodSocketConnected Replaced;
+  Replaced.Error = TEXT("Another realm connection was started.");
+  Previous.ExecuteIfBound(Replaced);
+  if (Handshake != LastRealmHandshake) {
+    // One of these callbacks started another
+    return;
   }
 
   RequestRealmToken(
@@ -2405,6 +1956,7 @@ void URedwoodClientInterface::InitiateRealmHandshake(
         false, GetDefault<URedwoodSettings>()->bVerifyTLSCertificate
       );
       BindRealmEvents();
+      OnConnectionCreated.Broadcast(ERedwoodConnection::Realm);
       bSentRealmConnected = false;
       bRealmDisconnected = true;
 
@@ -2476,7 +2028,7 @@ void URedwoodClientInterface::RequestRealmToken(
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetStringField(TEXT("realmId"), RealmId);
   SendRequest(
-    Director,
+    ERedwoodConnection::Director,
     TEXT("realm:auth:player:connect:client-to-director"),
     Payload,
     MoveTemp(Callback)
@@ -2575,7 +2127,7 @@ void URedwoodClientInterface::FinalizeRealmHandshake(const FString &Token) {
 
   const int32 Handshake = LastRealmHandshake;
   SendRequest(
-    Realm,
+    ERedwoodConnection::Realm,
     TEXT("realm:auth:player:connect:client-to-realm"),
     Payload,
     [this, Handshake](const FRedwoodAnswer &Answer) {
@@ -2642,12 +2194,10 @@ void URedwoodClientInterface::BindRealmEvents() {
   Realm->OnEvent(
     TEXT("realm:ticketing:ticket-error"),
     [this](const FString &Event, const TSharedPtr<FJsonValue> &Message) {
-      FRedwoodTicketingUpdate Update;
-      Update.Type = ERedwoodTicketingUpdateType::TicketError;
-      Update.Message = Message->AsObject()->GetStringField(TEXT("error"));
-      OnTicketingUpdate.ExecuteIfBound(Update);
-
-      OnTicketingUpdate = FRedwoodTicketingUpdateDelegate();
+      EndTicket(
+        ERedwoodTicketingUpdateType::TicketError,
+        Message->AsObject()->GetStringField(TEXT("error"))
+      );
     },
     TEXT("/"),
     ESIOThreadOverrideOption::USE_GAME_THREAD
@@ -2661,6 +2211,7 @@ void URedwoodClientInterface::BindRealmEvents() {
       bool bShouldStitch = MessageObject->GetBoolField(TEXT("shouldStitch"));
       ServerConnection = MessageObject->GetStringField(TEXT("connection"));
       ServerToken = MessageObject->GetStringField(TEXT("token"));
+      ForgetTicket();
 
       if (bShouldStitch) {
         FURL URL = GetConnectionURL();
@@ -2669,8 +2220,6 @@ void URedwoodClientInterface::BindRealmEvents() {
         FString ConsoleCommand = GetConnectionConsoleCommand();
         OnRequestToJoinServer.Broadcast(ConsoleCommand);
       }
-
-      OnTicketingUpdate = FRedwoodTicketingUpdateDelegate();
     },
     TEXT("/"),
     ESIOThreadOverrideOption::USE_GAME_THREAD
@@ -2754,42 +2303,22 @@ TMap<FString, float> URedwoodClientInterface::GetRegions() {
 void URedwoodClientInterface::ListCharacters(
   FRedwoodListCharactersOutputDelegate OnOutput
 ) {
-  if (!Realm.IsValid() || !Realm->bIsConnected) {
-    FRedwoodListCharactersOutput Output;
-    Output.Error = TEXT("Not connected to Realm.");
-    OnOutput.ExecuteIfBound(Output);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
 
-  Realm->Emit(
+  SendFor<FRedwoodListCharactersOutput>(
+    ERedwoodConnection::Realm,
     TEXT("realm:characters:list"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-      TArray<TSharedPtr<FJsonValue>> Characters =
-        MessageObject->GetArrayField(TEXT("characters"));
-
-      CharacterNamesById.Reset();
-      TArray<FRedwoodCharacterBackend> CharactersStruct;
-      for (TSharedPtr<FJsonValue> Character : Characters) {
-        TSharedPtr<FJsonObject> CharacterData = Character->AsObject();
-
-        FRedwoodCharacterBackend CharacterStruct =
-          URedwoodCommonGameSubsystem::ParseCharacter(CharacterData);
-
-        CharactersStruct.Add(CharacterStruct);
-
-        CharacterNamesById.Add(CharacterStruct.Id, CharacterStruct.Name);
+    OnOutput,
+    [this](const FJsonObject &Answer, FRedwoodListCharactersOutput &Output) {
+      Output.Characters = ReadCharacters(Answer);
+      if (Output.Error.IsEmpty()) {
+        CharacterNamesById.Reset();
+        for (const FRedwoodCharacterBackend &Character : Output.Characters) {
+          CharacterNamesById.Add(Character.Id, Character.Name);
+        }
       }
-
-      FRedwoodListCharactersOutput Output;
-      Output.Error = Error;
-      Output.Characters = CharactersStruct;
-      OnOutput.ExecuteIfBound(Output);
     }
   );
 }
@@ -2797,41 +2326,19 @@ void URedwoodClientInterface::ListCharacters(
 void URedwoodClientInterface::ListArchivedCharacters(
   FRedwoodListCharactersOutputDelegate OnOutput
 ) {
-  if (!Realm.IsValid() || !Realm->bIsConnected) {
-    FRedwoodListCharactersOutput Output;
-    Output.Error = TEXT("Not connected to Realm.");
-    OnOutput.ExecuteIfBound(Output);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetBoolField(TEXT("includeArchived"), true);
 
-  Realm->Emit(
+  SendFor<FRedwoodListCharactersOutput>(
+    ERedwoodConnection::Realm,
     TEXT("realm:characters:list"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-      TArray<TSharedPtr<FJsonValue>> Characters =
-        MessageObject->GetArrayField(TEXT("characters"));
-
-      TArray<FRedwoodCharacterBackend> CharactersStruct;
-      for (TSharedPtr<FJsonValue> Character : Characters) {
-        TSharedPtr<FJsonObject> CharacterData = Character->AsObject();
-
-        FRedwoodCharacterBackend ParsedCharacter =
-          URedwoodCommonGameSubsystem::ParseCharacter(CharacterData);
-        if (ParsedCharacter.bArchived) {
-          CharactersStruct.Add(ParsedCharacter);
-        }
-      }
-
-      FRedwoodListCharactersOutput Output;
-      Output.Error = Error;
-      Output.Characters = CharactersStruct;
-      OnOutput.ExecuteIfBound(Output);
+    OnOutput,
+    [](const FJsonObject &Answer, FRedwoodListCharactersOutput &Output) {
+      Output.Characters = ReadCharacters(Answer);
+      Output.Characters.RemoveAll([](const FRedwoodCharacterBackend &Character
+                                  ) { return !Character.bArchived; });
     }
   );
 }
@@ -2864,85 +2371,44 @@ void URedwoodClientInterface::CreateCharacter(
     TEXT("characterCreatorData"), CharacterCreatorData->GetRootObject()
   );
 
-  Realm->Emit(
+  SendFor<FRedwoodGetCharacterOutput>(
+    ERedwoodConnection::Realm,
     TEXT("realm:characters:create"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-
-      FRedwoodGetCharacterOutput Output;
-      Output.Error = Error;
-
-      const TSharedPtr<FJsonObject> *CharacterObj;
-      if (MessageObject->TryGetObjectField(TEXT("character"), CharacterObj)) {
-        Output.Character =
-          URedwoodCommonGameSubsystem::ParseCharacter(*CharacterObj);
-      }
-
-      OnOutput.ExecuteIfBound(Output);
-    }
+    OnOutput,
+    ReadCharacter
   );
 }
 
 void URedwoodClientInterface::SetCharacterArchived(
   FString CharacterId, bool bArchived, FRedwoodErrorOutputDelegate OnOutput
 ) {
-  if (!Realm.IsValid() || !Realm->bIsConnected) {
-    FString Error = TEXT("Not connected to Realm.");
-    OnOutput.ExecuteIfBound(Error);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("id"), PlayerId);
   Payload->SetStringField(TEXT("characterId"), CharacterId);
   Payload->SetBoolField(TEXT("archived"), bArchived);
 
-  Realm->Emit(
+  SendForError(
+    ERedwoodConnection::Realm,
     TEXT("realm:characters:archive"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-
-      OnOutput.ExecuteIfBound(Error);
-    }
+    OnOutput
   );
 }
 
 void URedwoodClientInterface::GetCharacterData(
   FString CharacterIdOrName, FRedwoodGetCharacterOutputDelegate OnOutput
 ) {
-  if (!Realm.IsValid() || !Realm->bIsConnected) {
-    FRedwoodGetCharacterOutput Output;
-    Output.Error = TEXT("Not connected to Realm.");
-    OnOutput.ExecuteIfBound(Output);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("id"), PlayerId);
   Payload->SetStringField(TEXT("characterIdOrName"), CharacterIdOrName);
 
-  Realm->Emit(
+  SendFor<FRedwoodGetCharacterOutput>(
+    ERedwoodConnection::Realm,
     TEXT("realm:characters:get"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-
-      FRedwoodGetCharacterOutput Output;
-      Output.Error = Error;
-
-      const TSharedPtr<FJsonObject> *CharacterObj;
-      if (MessageObject->TryGetObjectField(TEXT("character"), CharacterObj)) {
-        Output.Character =
-          URedwoodCommonGameSubsystem::ParseCharacter(*CharacterObj);
-      }
-
-      OnOutput.ExecuteIfBound(Output);
-    }
+    OnOutput,
+    ReadCharacter
   );
 }
 
@@ -2952,13 +2418,6 @@ void URedwoodClientInterface::SetCharacterData(
   USIOJsonObject *CharacterCreatorData,
   FRedwoodGetCharacterOutputDelegate OnOutput
 ) {
-  if (!Realm.IsValid() || !Realm->bIsConnected) {
-    FRedwoodGetCharacterOutput Output;
-    Output.Error = TEXT("Not connected to Realm.");
-    OnOutput.ExecuteIfBound(Output);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetStringField(TEXT("characterId"), CharacterId);
@@ -2973,24 +2432,12 @@ void URedwoodClientInterface::SetCharacterData(
     );
   }
 
-  Realm->Emit(
+  SendFor<FRedwoodGetCharacterOutput>(
+    ERedwoodConnection::Realm,
     TEXT("realm:characters:set:client"),
     Payload,
-    [this, OnOutput, CharacterId](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-
-      FRedwoodGetCharacterOutput Output;
-      Output.Error = Error;
-
-      const TSharedPtr<FJsonObject> *CharacterObj;
-      if (MessageObject->TryGetObjectField(TEXT("character"), CharacterObj)) {
-        Output.Character =
-          URedwoodCommonGameSubsystem::ParseCharacter(*CharacterObj);
-      }
-
-      OnOutput.ExecuteIfBound(Output);
-    }
+    OnOutput,
+    ReadCharacter
   );
 }
 
@@ -3005,7 +2452,7 @@ void URedwoodClientInterface::SelectCharacterOnRealm(
   Payload->SetStringField(TEXT("characterId"), SelectedCharacterId);
 
   SendRequest(
-    Realm,
+    ERedwoodConnection::Realm,
     TEXT("realm:characters:select"),
     Payload,
     [this, Selection, OnSelected](const FRedwoodAnswer &Answer) {
@@ -3078,9 +2525,9 @@ void URedwoodClientInterface::JoinMatchmaking(
     return;
   }
 
+  StartTicket(OnUpdate);
   TicketingProfileId = ProfileId;
   TicketingRegions = InRegions;
-  OnTicketingUpdate = OnUpdate;
   AttemptJoinMatchmaking();
 }
 
@@ -3117,22 +2564,8 @@ void URedwoodClientInterface::JoinQueue(
 
   Payload->SetObjectField(TEXT("data"), QueueData);
 
-  OnTicketingUpdate = OnUpdate;
-
-  Realm
-    ->Emit(TEXT("realm:ticketing:join:queue"), Payload, [this](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-
-      FRedwoodTicketingUpdate Update;
-      Update.Type = ERedwoodTicketingUpdateType::JoinResponse;
-      Update.Message = Error;
-      OnTicketingUpdate.ExecuteIfBound(Update);
-
-      if (!Error.IsEmpty()) {
-        OnTicketingUpdate = FRedwoodTicketingUpdateDelegate();
-      }
-    });
+  StartTicket(OnUpdate);
+  SendJoin(TEXT("realm:ticketing:join:queue"), Payload);
 }
 
 void URedwoodClientInterface::JoinCustom(
@@ -3148,46 +2581,22 @@ void URedwoodClientInterface::JoinCustom(
     return;
   }
 
+  StartTicket(OnUpdate);
   TicketingRegions = InRegions;
-  OnTicketingUpdate = OnUpdate;
   bTicketingTransferWholeParty = bTransferWholeParty;
   AttemptJoinCustom();
 }
 
 void URedwoodClientInterface::AttemptJoinCustom() {
-  if (!Realm.IsValid() || !Realm->bIsConnected) {
-    FRedwoodTicketingUpdate Update;
-    Update.Type = ERedwoodTicketingUpdateType::JoinResponse;
-    Update.Message = TEXT("Not connected to Realm.");
-    OnTicketingUpdate.ExecuteIfBound(Update);
-    OnTicketingUpdate = FRedwoodTicketingUpdateDelegate();
-    return;
-  }
-
   if (SelectedCharacterId.IsEmpty()) {
-    FRedwoodTicketingUpdate Update;
-    Update.Type = ERedwoodTicketingUpdateType::JoinResponse;
-    Update.Message = TEXT("Please select a character before joining.");
-    OnTicketingUpdate.ExecuteIfBound(Update);
+    EndTicket(
+      ERedwoodTicketingUpdateType::JoinResponse,
+      TEXT("Please select a character before joining.")
+    );
     return;
   }
 
-  if (PingAverages.Num() != Regions.Num()) {
-    // we haven't finished getting a single set of ping averages yet
-    // let's delay sending our join request
-    UE_LOG(
-      LogRedwood,
-      Log,
-      TEXT(
-        "Not enough ping averages. Num averages: %d, num Regions: %d. Will attempt again."
-      ),
-      PingAverages.Num(),
-      Regions.Num()
-    );
-
-    TimerManager.SetTimer(
-      PingTimer, this, &URedwoodClientInterface::AttemptJoinCustom, 2.f, false
-    );
+  if (WaitForPings(&URedwoodClientInterface::AttemptJoinCustom)) {
     return;
   }
 
@@ -3198,82 +2607,183 @@ void URedwoodClientInterface::AttemptJoinCustom() {
     TEXT("transferWholeParty"), bTicketingTransferWholeParty
   );
 
-  TArray<TSharedPtr<FJsonValue>> DesiredRegions;
-  for (FString RegionName : TicketingRegions) {
-    float *Ping = PingAverages.Find(RegionName);
+  Payload->SetArrayField(TEXT("regions"), MakeTicketRegions());
 
-    if (Ping == nullptr) {
-      UE_LOG(
-        LogRedwood,
-        Error,
-        TEXT("Could not find ping for region %s."),
-        *RegionName
-      );
-      continue;
-    }
-
-    TSharedPtr<FJsonObject> RegionObject = MakeShareable(new FJsonObject);
-    RegionObject->SetStringField(TEXT("name"), RegionName);
-    RegionObject->SetNumberField(TEXT("ping"), *Ping);
-
-    TSharedPtr<FJsonValueObject> Value =
-      MakeShareable(new FJsonValueObject(RegionObject));
-
-    DesiredRegions.Add(Value);
-  }
-  Payload->SetArrayField(TEXT("regions"), DesiredRegions);
-
-  Realm
-    ->Emit(TEXT("realm:ticketing:join:custom"), Payload, [this](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-
-      FRedwoodTicketingUpdate Update;
-      Update.Type = ERedwoodTicketingUpdateType::JoinResponse;
-      Update.Message = Error;
-      OnTicketingUpdate.ExecuteIfBound(Update);
-
-      if (!Error.IsEmpty()) {
-        OnTicketingUpdate = FRedwoodTicketingUpdateDelegate();
-      }
-    });
+  SendJoin(TEXT("realm:ticketing:join:custom"), Payload);
 }
 
 void URedwoodClientInterface::LeaveTicketing(
   FRedwoodErrorOutputDelegate OnOutput
 ) {
-  if (!Realm.IsValid() || !Realm->bIsConnected) {
-    FString Error = TEXT("Not connected to Realm.");
-    OnOutput.ExecuteIfBound(Error);
-    return;
+  if (TimerManager.IsTimerActive(TicketTimer)) {
+    // The backend hasn't heard of it yet
+    ForgetTicket();
   }
 
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
 
-  Realm->Emit(
+  const int32 Ticket = LastTicket;
+  SendRequest(
+    ERedwoodConnection::Realm,
     TEXT("realm:ticketing:leave"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-
-      OnOutput.ExecuteIfBound(Error);
+    [this, Ticket, OnOutput](const FRedwoodAnswer &Answer) {
+      if (Answer.Error.IsEmpty() && Ticket == LastTicket) {
+        ForgetTicket();
+      }
+      OnOutput.ExecuteIfBound(Answer.Error);
     }
   );
+}
+
+void URedwoodClientInterface::StartTicket(
+  const FRedwoodTicketingUpdateDelegate &OnUpdate
+) {
+  ForgetTicket();
+  OnTicketingUpdate = OnUpdate;
+  TicketPingSeconds = 0;
+}
+
+void URedwoodClientInterface::ForgetTicket() {
+  LastTicket++;
+  TimerManager.ClearTimer(TicketTimer);
+  OnTicketingUpdate.Unbind();
+}
+
+void URedwoodClientInterface::EndTicket(
+  ERedwoodTicketingUpdateType Type, const FString &Message
+) {
+  // Forgotten first, because the callback can join again.
+  const FRedwoodTicketingUpdateDelegate OnUpdate = OnTicketingUpdate;
+  ForgetTicket();
+  FRedwoodTicketingUpdate Update;
+  Update.Type = Type;
+  Update.Message = Message;
+  OnUpdate.ExecuteIfBound(Update);
+}
+
+void URedwoodClientInterface::SendJoin(
+  const TCHAR *Event, const TSharedPtr<FJsonObject> &Payload
+) {
+  if (!IsRealmConnected()) {
+    EndTicket(
+      ERedwoodTicketingUpdateType::JoinResponse,
+      NotConnectedTo(ERedwoodConnection::Realm)
+    );
+    return;
+  }
+
+  // The player must not end up in a match after hearing that joining failed.
+  const auto Leave = [this]() {
+    TSharedPtr<FJsonObject> LeavePayload = MakeShareable(new FJsonObject);
+    LeavePayload->SetStringField(TEXT("playerId"), PlayerId);
+    Realm->Emit(TEXT("realm:ticketing:leave"), LeavePayload);
+  };
+
+  const int32 Ticket = LastTicket;
+  FRedwoodRequest Request;
+  Request.Event = Event;
+  Request.Message = Payload;
+  Request.TimeoutSeconds = GetDefault<URedwoodSettings>()->RequestTimeout;
+  Request.OnAnswer = [this, Ticket, Leave](const FRedwoodAnswer &Answer) {
+    // Too late, and the player hasn't joined anything else since
+    if (Ticket == AbandonedTicket && LastTicket == Ticket + 1 &&
+        Answer.Object.IsValid() && Answer.Error.IsEmpty() &&
+        IsRealmConnected()) {
+      Leave();
+    }
+  };
+  GetRequests().Send(
+    Realm,
+    MoveTemp(Request),
+    [this, Ticket, Leave](const FRedwoodAnswer &Answer) {
+      if (Ticket != LastTicket) {
+        return;
+      }
+      if (Answer.Error.IsEmpty()) {
+        // A copy, because the callback can join something else.
+        const FRedwoodTicketingUpdateDelegate OnUpdate = OnTicketingUpdate;
+        FRedwoodTicketingUpdate Update;
+        Update.Type = ERedwoodTicketingUpdateType::JoinResponse;
+        OnUpdate.ExecuteIfBound(Update);
+        return;
+      }
+      if (Answer.Error == RedwoodRequestErrors::NoAnswer &&
+          IsRealmConnected()) {
+        AbandonedTicket = Ticket;
+        Leave();
+      }
+      EndTicket(
+        Answer.Error == RedwoodRequestErrors::ConnectionLost
+          ? ERedwoodTicketingUpdateType::TicketError
+          : ERedwoodTicketingUpdateType::JoinResponse,
+        Answer.Error
+      );
+    }
+  );
+}
+
+bool URedwoodClientInterface::WaitForPings(
+  void (URedwoodClientInterface::*Retry)()
+) {
+  // A region that can't be reached must not keep the player from joining.
+  if (!IsRealmConnected() ||
+      TicketPingSeconds >= GetDefault<URedwoodSettings>()->RequestTimeout) {
+    return false;
+  }
+  const bool bMeasured =
+    !TicketingRegions.ContainsByPredicate([this](const FString &Name) {
+      return Regions.Contains(Name) && !PingAverages.Contains(Name);
+    });
+  if (bMeasured) {
+    return false;
+  }
+
+  if (TicketPingSeconds == 0) {
+    UE_LOG(
+      LogRedwood,
+      Log,
+      TEXT("Waiting for the pings to the regions before joining")
+    );
+  }
+  // Not the timer of the pings, which would take the place of this one.
+  TicketPingSeconds += 1;
+  TimerManager.SetTimer(TicketTimer, this, Retry, 1.f, false);
+  return true;
+}
+
+TArray<TSharedPtr<FJsonValue>> URedwoodClientInterface::MakeTicketRegions(
+) const {
+  TArray<TSharedPtr<FJsonValue>> Result;
+  const auto Add = [&Result](const FString &Name, float Ping) {
+    const TSharedPtr<FJsonObject> Region = MakeShared<FJsonObject>();
+    Region->SetStringField(TEXT("name"), Name);
+    Region->SetNumberField(TEXT("ping"), Ping);
+    Result.Add(MakeShared<FJsonValueObject>(Region));
+  };
+  for (const FString &Name : TicketingRegions) {
+    if (const float *Ping = PingAverages.Find(Name)) {
+      Add(Name, *Ping);
+    } else {
+      UE_LOG(
+        LogRedwood, Warning, TEXT("There is no ping for the region %s"), *Name
+      );
+    }
+  }
+  if (Result.Num() == 0) {
+    // The backend can still choose one of them.
+    for (const FString &Name : TicketingRegions) {
+      Add(Name, 0);
+    }
+  }
+  return Result;
 }
 
 void URedwoodClientInterface::ListProxies(
   TArray<FString> PrivateProxyReferences,
   FRedwoodListProxiesOutputDelegate OnOutput
 ) {
-  if (!Realm.IsValid() || !Realm->bIsConnected) {
-    FRedwoodListProxiesOutput Output;
-    Output.Error = TEXT("Not connected to Realm.");
-    OnOutput.ExecuteIfBound(Output);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
 
@@ -3287,27 +2797,18 @@ void URedwoodClientInterface::ListProxies(
     TEXT("privateProxyReferences"), PrivateProxyReferencesArray
   );
 
-  Realm->Emit(
+  SendFor<FRedwoodListProxiesOutput>(
+    ERedwoodConnection::Realm,
     TEXT("realm:servers:list-proxies"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-      TArray<TSharedPtr<FJsonValue>> Proxies =
-        MessageObject->GetArrayField(TEXT("proxies"));
-
-      TArray<FRedwoodGameServerProxy> ProxiesStruct;
-      for (TSharedPtr<FJsonValue> Proxy : Proxies) {
-        TSharedPtr<FJsonObject> ProxyData = Proxy->AsObject();
-        ProxiesStruct.Add(
-          URedwoodCommonGameSubsystem::ParseServerProxy(ProxyData)
+    OnOutput,
+    [](const FJsonObject &Answer, FRedwoodListProxiesOutput &Output) {
+      for (const TSharedPtr<FJsonValue> &Proxy :
+           ReadArray(Answer, TEXT("proxies"))) {
+        Output.Proxies.Add(
+          URedwoodCommonGameSubsystem::ParseServerProxy(Proxy->AsObject())
         );
       }
-
-      FRedwoodListProxiesOutput Output;
-      Output.Error = Error;
-      Output.Proxies = ProxiesStruct;
-      OnOutput.ExecuteIfBound(Output);
     }
   );
 }
@@ -3383,21 +2884,17 @@ void URedwoodClientInterface::CreateProxy(
 
   Payload->SetBoolField(TEXT("startOnBoot"), Parameters.bStartOnBoot);
 
-  Realm->Emit(
+  SendFor<FRedwoodCreateProxyOutput>(
+    ERedwoodConnection::Realm,
     TEXT("realm:servers:create-proxy"),
     Payload,
-    [this, OnOutput](auto Response) {
-      FRedwoodCreateProxyOutput Output;
-
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-      Output.Error = MessageObject->GetStringField(TEXT("error"));
-
-      MessageObject->TryGetStringField(
-        TEXT("proxyReference"), Output.ProxyReference
-      );
-
-      OnOutput.ExecuteIfBound(Output);
-    }
+    OnOutput,
+    [](const FJsonObject &Answer, FRedwoodCreateProxyOutput &Output) {
+      Answer.TryGetStringField(TEXT("proxyReference"), Output.ProxyReference);
+    },
+    // It can take minutes until the server is there, and the realm knows how
+    // long that may take.
+    ERedwoodRequestLimit::Connection
   );
 }
 
@@ -3435,80 +2932,38 @@ void URedwoodClientInterface::JoinProxyWithSingleInstance(
     Payload->SetField(TEXT("password"), NullValue);
   }
 
-  Realm->Emit(
+  SendFor<FRedwoodJoinServerOutput>(
+    ERedwoodConnection::Realm,
     TEXT("realm:servers:join-proxy"),
     Payload,
-    [this, OnOutput](auto Response) {
-      FRedwoodJoinServerOutput Output;
-
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-      Output.Error = MessageObject->GetStringField(TEXT("error"));
-
-      MessageObject->TryGetStringField(
-        TEXT("connectionUri"), Output.ConnectionUri
-      );
-      MessageObject->TryGetStringField(TEXT("token"), Output.Token);
-
-      OnOutput.ExecuteIfBound(Output);
-    }
+    OnOutput,
+    [](const FJsonObject &Answer, FRedwoodJoinServerOutput &Output) {
+      Answer.TryGetStringField(TEXT("connectionUri"), Output.ConnectionUri);
+      Answer.TryGetStringField(TEXT("token"), Output.Token);
+    },
+    // The server may have to start first
+    ERedwoodRequestLimit::Connection
   );
 }
 
 void URedwoodClientInterface::StopProxy(
   FString ServerProxyId, FRedwoodErrorOutputDelegate OnOutput
 ) {
-  if (!Realm.IsValid() || !Realm->bIsConnected) {
-    FString Error = TEXT("Not connected to Realm.");
-    OnOutput.ExecuteIfBound(Error);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("id"), PlayerId);
 
   Payload->SetStringField(TEXT("proxyId"), ServerProxyId);
 
-  Realm->Emit(
+  SendForError(
+    ERedwoodConnection::Realm,
     TEXT("realm:servers:stop-proxy"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-
-      OnOutput.ExecuteIfBound(MessageObject->GetStringField(TEXT("error")));
-    }
+    OnOutput
   );
 }
 
 void URedwoodClientInterface::AttemptJoinMatchmaking() {
-  if (!Realm.IsValid() || !Realm->bIsConnected) {
-    FRedwoodTicketingUpdate Update;
-    Update.Type = ERedwoodTicketingUpdateType::JoinResponse;
-    Update.Message = TEXT("Not connected to Realm.");
-    OnTicketingUpdate.ExecuteIfBound(Update);
-    OnTicketingUpdate = FRedwoodTicketingUpdateDelegate();
-    return;
-  }
-
-  if (PingAverages.Num() != Regions.Num()) {
-    // we haven't finished getting a single set of ping averages yet
-    // let's delay sending our join request
-    UE_LOG(
-      LogRedwood,
-      Log,
-      TEXT(
-        "Not enough ping averages. Num averages: %d, num Regions: %d. Will attempt again."
-      ),
-      PingAverages.Num(),
-      Regions.Num()
-    );
-
-    TimerManager.SetTimer(
-      PingTimer,
-      this,
-      &URedwoodClientInterface::AttemptJoinMatchmaking,
-      2.f,
-      false
-    );
+  if (WaitForPings(&URedwoodClientInterface::AttemptJoinMatchmaking)) {
     return;
   }
 
@@ -3520,50 +2975,11 @@ void URedwoodClientInterface::AttemptJoinMatchmaking() {
 
   MatchmakingData->SetStringField(TEXT("profileId"), TicketingProfileId);
 
-  TArray<TSharedPtr<FJsonValue>> DesiredRegions;
-  for (FString RegionName : TicketingRegions) {
-    float *Ping = PingAverages.Find(RegionName);
-
-    if (Ping == nullptr) {
-      UE_LOG(
-        LogRedwood,
-        Error,
-        TEXT("Could not find ping for region %s."),
-        *RegionName
-      );
-      continue;
-    }
-
-    TSharedPtr<FJsonObject> RegionObject = MakeShareable(new FJsonObject);
-    RegionObject->SetStringField(TEXT("name"), RegionName);
-    RegionObject->SetNumberField(TEXT("ping"), *Ping);
-
-    TSharedPtr<FJsonValueObject> Value =
-      MakeShareable(new FJsonValueObject(RegionObject));
-
-    DesiredRegions.Add(Value);
-  }
-  MatchmakingData->SetArrayField(TEXT("regions"), DesiredRegions);
+  MatchmakingData->SetArrayField(TEXT("regions"), MakeTicketRegions());
 
   Payload->SetObjectField(TEXT("data"), MatchmakingData);
 
-  Realm->Emit(
-    TEXT("realm:ticketing:join:matchmaking"),
-    Payload,
-    [this](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-
-      FRedwoodTicketingUpdate Update;
-      Update.Type = ERedwoodTicketingUpdateType::JoinResponse;
-      Update.Message = Error;
-      OnTicketingUpdate.ExecuteIfBound(Update);
-
-      if (!Error.IsEmpty()) {
-        OnTicketingUpdate = FRedwoodTicketingUpdateDelegate();
-      }
-    }
-  );
+  SendJoin(TEXT("realm:ticketing:join:matchmaking"), Payload);
 }
 
 void URedwoodClientInterface::GetOrCreateParty(
@@ -3588,50 +3004,32 @@ void URedwoodClientInterface::GetOrCreateParty(
   Payload->SetStringField(TEXT("characterId"), SelectedCharacterId);
   Payload->SetBoolField(TEXT("createIfNotInParty"), bCreateIfNotInParty);
 
-  Realm->Emit(
+  SendFor<FRedwoodGetPartyOutput>(
+    ERedwoodConnection::Realm,
     TEXT("realm:parties:get:frontend"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-
-      FRedwoodGetPartyOutput Output;
-      Output.Error = Error;
-
-      if (Error.IsEmpty()) {
-        const TSharedPtr<FJsonObject> *PartyObj;
-        if (MessageObject->TryGetObjectField(TEXT("party"), PartyObj)) {
-          Output.Party = URedwoodCommonGameSubsystem::ParseParty(*PartyObj);
-          CurrentParty = Output.Party;
-        }
+    OnOutput,
+    [this](const FJsonObject &Answer, FRedwoodGetPartyOutput &Output) {
+      if (ReadParty(Answer, Output)) {
+        CurrentParty = Output.Party;
       }
-
-      OnOutput.ExecuteIfBound(Output);
     }
   );
 }
 
 void URedwoodClientInterface::LeaveParty(FRedwoodErrorOutputDelegate OnOutput) {
-  if (!Realm.IsValid() || !Realm->bIsConnected) {
-    OnOutput.ExecuteIfBound(TEXT("Not connected to Realm."));
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
 
-  Realm->Emit(
+  SendRequest(
+    ERedwoodConnection::Realm,
     TEXT("realm:parties:leave"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-
-      if (Error.IsEmpty()) {
+    [this, OnOutput](const FRedwoodAnswer &Answer) {
+      if (Answer.Error.IsEmpty()) {
         CurrentParty = FRedwoodParty();
       }
-
-      OnOutput.ExecuteIfBound(Error);
+      OnOutput.ExecuteIfBound(Answer.Error);
     }
   );
 }
@@ -3639,57 +3037,33 @@ void URedwoodClientInterface::LeaveParty(FRedwoodErrorOutputDelegate OnOutput) {
 void URedwoodClientInterface::InviteToParty(
   FString TargetPlayerId, FRedwoodErrorOutputDelegate OnOutput
 ) {
-  if (!Realm.IsValid() || !Realm->bIsConnected) {
-    OnOutput.ExecuteIfBound(TEXT("Not connected to Realm."));
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetStringField(TEXT("targetPlayerId"), TargetPlayerId);
 
-  Realm->Emit(
+  SendForError(
+    ERedwoodConnection::Realm,
     TEXT("realm:parties:invites:initiate"),
     Payload,
-    [OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-      OnOutput.ExecuteIfBound(Error);
-    }
+    OnOutput
   );
 }
 
 void URedwoodClientInterface::ListPartyInvites(
   FRedwoodListPartyInvitesOutputDelegate OnOutput
 ) {
-  if (!Realm.IsValid() || !Realm->bIsConnected) {
-    FRedwoodListPartyInvitesOutput Output;
-    Output.Error = TEXT("Not connected to Realm.");
-    OnOutput.ExecuteIfBound(Output);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
 
-  Realm->Emit(
+  SendFor<FRedwoodListPartyInvitesOutput>(
+    ERedwoodConnection::Realm,
     TEXT("realm:parties:invites:get"),
     Payload,
-    [OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-
-      FRedwoodListPartyInvitesOutput Output;
-      Output.Error = Error;
-      if (Error.IsEmpty()) {
-        TArray<TSharedPtr<FJsonValue>> Invites =
-          MessageObject->GetArrayField(TEXT("invites"));
-
-        Output.Invites =
-          URedwoodCommonGameSubsystem::ParsePartyInvites(Invites);
-      }
-
-      OnOutput.ExecuteIfBound(Output);
+    OnOutput,
+    [](const FJsonObject &Answer, FRedwoodListPartyInvitesOutput &Output) {
+      Output.Invites = URedwoodCommonGameSubsystem::ParsePartyInvites(
+        ReadArray(Answer, TEXT("invites"))
+      );
     }
   );
 }
@@ -3718,65 +3092,37 @@ void URedwoodClientInterface::RespondToPartyInvite(
   Payload->SetStringField(TEXT("partyId"), PartyId);
   Payload->SetBoolField(TEXT("accept"), bAccept);
 
-  Realm->Emit(
+  SendFor<FRedwoodGetPartyOutput>(
+    ERedwoodConnection::Realm,
     TEXT("realm:parties:invites:respond"),
     Payload,
-    [OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-
-      FRedwoodGetPartyOutput Output;
-      Output.Error = Error;
-
-      if (Error.IsEmpty()) {
-        const TSharedPtr<FJsonObject> *PartyObj;
-        if (MessageObject->TryGetObjectField(TEXT("party"), PartyObj)) {
-          Output.Party = URedwoodCommonGameSubsystem::ParseParty(*PartyObj);
-        }
-      }
-
-      OnOutput.ExecuteIfBound(Output);
-    }
+    OnOutput,
+    ReadParty
   );
 }
 
 void URedwoodClientInterface::PromoteToPartyLeader(
   FString TargetPlayerId, FRedwoodErrorOutputDelegate OnOutput
 ) {
-  if (!Realm.IsValid() || !Realm->bIsConnected) {
-    OnOutput.ExecuteIfBound(TEXT("Not connected to Realm."));
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetStringField(TEXT("targetPlayerId"), TargetPlayerId);
 
-  Realm
-    ->Emit(TEXT("realm:parties:promote"), Payload, [OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-      OnOutput.ExecuteIfBound(Error);
-    });
+  SendForError(
+    ERedwoodConnection::Realm, TEXT("realm:parties:promote"), Payload, OnOutput
+  );
 }
 
 void URedwoodClientInterface::KickFromParty(
   FString TargetPlayerId, FRedwoodErrorOutputDelegate OnOutput
 ) {
-  if (!Realm.IsValid() || !Realm->bIsConnected) {
-    OnOutput.ExecuteIfBound(TEXT("Not connected to Realm."));
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetStringField(TEXT("targetPlayerId"), TargetPlayerId);
 
-  Realm->Emit(TEXT("realm:parties:kick"), Payload, [OnOutput](auto Response) {
-    TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-    FString Error = MessageObject->GetStringField(TEXT("error"));
-    OnOutput.ExecuteIfBound(Error);
-  });
+  SendForError(
+    ERedwoodConnection::Realm, TEXT("realm:parties:kick"), Payload, OnOutput
+  );
 }
 
 void URedwoodClientInterface::SetPartyData(
@@ -3784,13 +3130,6 @@ void URedwoodClientInterface::SetPartyData(
   USIOJsonObject *PartyData,
   FRedwoodGetPartyOutputDelegate OnOutput
 ) {
-  if (!Realm.IsValid() || !Realm->bIsConnected) {
-    FRedwoodGetPartyOutput Output;
-    Output.Error = TEXT("Not connected to Realm.");
-    OnOutput.ExecuteIfBound(Output);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
 
@@ -3802,22 +3141,13 @@ void URedwoodClientInterface::SetPartyData(
     Payload->SetObjectField(TEXT("data"), PartyData->GetRootObject());
   }
 
-  Realm->Emit(TEXT("realm:parties:set"), Payload, [OnOutput](auto Response) {
-    TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-    FString Error = MessageObject->GetStringField(TEXT("error"));
-
-    FRedwoodGetPartyOutput Output;
-    Output.Error = Error;
-
-    if (Error.IsEmpty()) {
-      const TSharedPtr<FJsonObject> *PartyObj;
-      if (MessageObject->TryGetObjectField(TEXT("party"), PartyObj)) {
-        Output.Party = URedwoodCommonGameSubsystem::ParseParty(*PartyObj);
-      }
-    }
-
-    OnOutput.ExecuteIfBound(Output);
-  });
+  SendFor<FRedwoodGetPartyOutput>(
+    ERedwoodConnection::Realm,
+    TEXT("realm:parties:set"),
+    Payload,
+    OnOutput,
+    ReadParty
+  );
 }
 
 void URedwoodClientInterface::SendEmoteToParty(FString Emote) {
@@ -3906,83 +3236,29 @@ FURL URedwoodClientInterface::GetConnectionURL() {
 void URedwoodClientInterface::GetDirectorGlobalData(
   FRedwoodGetGlobalDataOutputDelegate OnOutput
 ) {
-  if (!Director.IsValid() || !Director->bIsConnected) {
-    FRedwoodGetGlobalDataOutput Output;
-    Output.Error = TEXT("Not connected to Director.");
-    OnOutput.ExecuteIfBound(Output);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
 
-  Director->Emit(
+  SendFor<FRedwoodGetGlobalDataOutput>(
+    ERedwoodConnection::Director,
     TEXT("director:global-data:get:latest"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-
-      FRedwoodGetGlobalDataOutput Output;
-
-      if (!Error.IsEmpty()) {
-        Output.Error = Error;
-        OnOutput.ExecuteIfBound(Output);
-        return;
-      }
-
-      // null when no version has been published yet
-      MessageObject->TryGetNumberField(TEXT("id"), Output.Id);
-
-      const TSharedPtr<FJsonObject> *DataObj;
-      if (MessageObject->TryGetObjectField(TEXT("data"), DataObj)) {
-        Output.Data = NewObject<USIOJsonObject>();
-        Output.Data->SetRootObject(*DataObj);
-      }
-
-      OnOutput.ExecuteIfBound(Output);
-    }
+    OnOutput,
+    ReadGlobalData
   );
 }
 
 void URedwoodClientInterface::GetRealmGlobalData(
   FRedwoodGetGlobalDataOutputDelegate OnOutput
 ) {
-  if (!Realm.IsValid() || !Realm->bIsConnected) {
-    FRedwoodGetGlobalDataOutput Output;
-    Output.Error = TEXT("Not connected to Realm.");
-    OnOutput.ExecuteIfBound(Output);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
 
-  Realm->Emit(
+  SendFor<FRedwoodGetGlobalDataOutput>(
+    ERedwoodConnection::Realm,
     TEXT("realm:global-data:get:latest"),
     Payload,
-    [this, OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-
-      FRedwoodGetGlobalDataOutput Output;
-
-      if (!Error.IsEmpty()) {
-        Output.Error = Error;
-        OnOutput.ExecuteIfBound(Output);
-        return;
-      }
-
-      // null when no version has been published yet
-      MessageObject->TryGetNumberField(TEXT("id"), Output.Id);
-
-      const TSharedPtr<FJsonObject> *DataObj;
-      if (MessageObject->TryGetObjectField(TEXT("data"), DataObj)) {
-        Output.Data = NewObject<USIOJsonObject>();
-        Output.Data->SetRootObject(*DataObj);
-      }
-
-      OnOutput.ExecuteIfBound(Output);
-    }
+    OnOutput,
+    ReadGlobalData
   );
 }

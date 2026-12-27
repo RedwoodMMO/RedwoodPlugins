@@ -1,6 +1,7 @@
 // Copyright Incanta Games. All Rights Reserved.
 
 #include "RedwoodCommonGameSubsystem.h"
+#include "RedwoodPendingRequests.h"
 
 #if WITH_EDITOR
   #include "RedwoodEditorSettings.h"
@@ -997,6 +998,11 @@ bool URedwoodCommonGameSubsystem::ShouldUseBackend(UWorld *World) {
 #else
   return true;
 #endif
+}
+
+bool URedwoodCommonGameSubsystem::IsUnansweredError(const FString &Error) {
+  return Error == RedwoodRequestErrors::ConnectionLost ||
+    Error == RedwoodRequestErrors::NoAnswer;
 }
 
 ERedwoodFriendListType URedwoodCommonGameSubsystem::ParseFriendListType(

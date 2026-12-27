@@ -3,6 +3,7 @@
 #pragma once
 
 #include "RedwoodChatModule.h"
+#include "RedwoodClientInterface.h"
 
 #include "CoreMinimal.h"
 #include "SocketIONative.h"
@@ -211,24 +212,25 @@ private:
    * Which connection owns a channel type. Custom rooms exist on both, so the
    * caller says which one it means; everything else is decided by the channel.
    */
-  TSharedPtr<FSocketIONative> ConnectionFor(
+  static ERedwoodConnection ConnectionFor(
     ERedwoodChatRoomType Type, bool bCharacterSpace
-  ) const;
+  );
+
+  bool IsConnected(ERedwoodConnection Connection) const;
 
   /** True when this channel type lives on the realm connection. */
   static bool IsCharacterSpace(ERedwoodChatRoomType Type);
 
-  void BindReceive(TSharedPtr<FSocketIONative> Connection, bool bCharacterSpace);
+  void BindReceive(ERedwoodConnection Connection);
 
   void HandleReceived(
     const TSharedPtr<FJsonObject> &Message, bool bCharacterSpace
   );
 
-  TSharedPtr<FJsonObject> MakeRequest(bool bCharacterSpace) const;
+  TSharedPtr<FJsonObject> MakeRequest() const;
 
-  TSharedPtr<FSocketIONative> Director;
-  TSharedPtr<FSocketIONative> Realm;
-  FString PlayerId;
+  // Has the connections and the player, which can both change
+  TWeakObjectPtr<URedwoodClientInterface> Client;
 
   /**
    * Which space each custom room was joined in, so later sends and leaves go

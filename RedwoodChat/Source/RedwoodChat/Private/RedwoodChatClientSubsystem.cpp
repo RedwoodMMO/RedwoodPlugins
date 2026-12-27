@@ -17,10 +17,13 @@ FDateTime ParseTimestamp(const TSharedPtr<FJsonObject> &Object) {
   return FDateTime::UtcNow();
 }
 
-FString ErrorOf(const TSharedPtr<FJsonObject> &Object) {
-  FString Error;
-  Object->TryGetStringField(TEXT("error"), Error);
-  return Error;
+/** For requests whose caller doesn't hear how they went. */
+FRedwoodPendingRequests::FCallback LogError(const TCHAR *What) {
+  return [What](const FRedwoodAnswer &Answer) {
+    if (!Answer.Error.IsEmpty()) {
+      UE_LOG(LogRedwoodChat, Error, TEXT("%s: %s"), What, *Answer.Error);
+    }
+  };
 }
 
 ERedwoodChatRoomJoinPolicy ParseJoinPolicy(const FString &Raw) {
@@ -38,7 +41,7 @@ TArray<FRedwoodChatRoom> ParseRooms(const TSharedPtr<FJsonObject> &Object) {
   TArray<FRedwoodChatRoom> Rooms;
 
   const TArray<TSharedPtr<FJsonValue>> *Values;
-  if (!Object->TryGetArrayField(TEXT("rooms"), Values)) {
+  if (!Object.IsValid() || !Object->TryGetArrayField(TEXT("rooms"), Values)) {
     return Rooms;
   }
 
@@ -74,8 +77,10 @@ void URedwoodClientChatSubsystem::Initialize(
 }
 
 void URedwoodClientChatSubsystem::Deinitialize() {
-  Director.Reset();
-  Realm.Reset();
+  if (Client.IsValid()) {
+    Client->OnConnectionCreated.RemoveAll(this);
+  }
+  Client = nullptr;
   bInitialized = false;
 
   Super::Deinitialize();
@@ -110,25 +115,33 @@ void URedwoodClientChatSubsystem::InitializeChatConnection(
 
   // No credentials to fetch and no second server to log into: chat listens on
   // the connections the player already has.
-  PlayerId = ClientInterface->GetPlayerId();
-  Director = ClientInterface->GetDirectorConnection();
-  Realm = ClientInterface->GetRealmConnection();
-
-  BindReceive(Director, false);
-
+  //
   // The realm connection is optional here. A player sitting in the main menu
   // has no realm and no character, and correctly belongs to no character-space
-  // channel; realm chat starts working once they are in one.
-  if (Realm.IsValid()) {
-    BindReceive(Realm, true);
-  }
+  // channel; realm chat starts working once they are in one. They get a new
+  // connection each time they go to a realm.
+  Client = ClientInterface;
+  BindReceive(ERedwoodConnection::Director);
+  BindReceive(ERedwoodConnection::Realm);
+  Client->OnConnectionCreated.AddUObject(
+    this, &URedwoodClientChatSubsystem::BindReceive
+  );
 
   bInitialized = true;
   OnOutput.ExecuteIfBound(TEXT(""));
 }
 
 bool URedwoodClientChatSubsystem::IsConnected() {
-  return bInitialized && Director.IsValid() && Director->bIsConnected;
+  return bInitialized && IsConnected(ERedwoodConnection::Director);
+}
+
+bool URedwoodClientChatSubsystem::IsConnected(ERedwoodConnection Connection
+) const {
+  if (!Client.IsValid()) {
+    return false;
+  }
+  const TSharedPtr<FSocketIONative> Socket = Client->GetConnection(Connection);
+  return Socket.IsValid() && Socket->bIsConnected;
 }
 
 bool URedwoodClientChatSubsystem::IsCharacterSpace(ERedwoodChatRoomType Type) {
@@ -147,38 +160,40 @@ bool URedwoodClientChatSubsystem::IsCharacterSpace(ERedwoodChatRoomType Type) {
   }
 }
 
-TSharedPtr<FSocketIONative> URedwoodClientChatSubsystem::ConnectionFor(
+ERedwoodConnection URedwoodClientChatSubsystem::ConnectionFor(
   ERedwoodChatRoomType Type, bool bCharacterSpace
-) const {
-  const bool bUseRealm = IsCharacterSpace(Type) || bCharacterSpace;
-  return bUseRealm ? Realm : Director;
+) {
+  return IsCharacterSpace(Type) || bCharacterSpace
+    ? ERedwoodConnection::Realm
+    : ERedwoodConnection::Director;
 }
 
-TSharedPtr<FJsonObject> URedwoodClientChatSubsystem::MakeRequest(
-  bool bCharacterSpace
-) const {
+TSharedPtr<FJsonObject> URedwoodClientChatSubsystem::MakeRequest() const {
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
-  Payload->SetStringField(TEXT("playerId"), PlayerId);
+  Payload->SetStringField(TEXT("playerId"), Client->GetPlayerId());
   return Payload;
 }
 
-void URedwoodClientChatSubsystem::BindReceive(
-  TSharedPtr<FSocketIONative> Connection, bool bCharacterSpace
-) {
-  if (!Connection.IsValid()) {
+void URedwoodClientChatSubsystem::BindReceive(ERedwoodConnection Connection) {
+  const TSharedPtr<FSocketIONative> Socket = Client->GetConnection(Connection);
+  if (!Socket.IsValid()) {
     return;
   }
 
-  Connection->OnEvent(
+  const bool bCharacterSpace = Connection == ERedwoodConnection::Realm;
+  TWeakObjectPtr<URedwoodClientChatSubsystem> WeakChat = this;
+  Socket->OnEvent(
     TEXT("chat:received"),
-    [this, bCharacterSpace](
+    [WeakChat, bCharacterSpace](
       const FString &Event, const TSharedPtr<FJsonValue> &Message
     ) {
       const TSharedPtr<FJsonObject> Object = Message->AsObject();
-      if (Object.IsValid()) {
-        HandleReceived(Object, bCharacterSpace);
+      if (Object.IsValid() && WeakChat.IsValid()) {
+        WeakChat->HandleReceived(Object, bCharacterSpace);
       }
-    }
+    },
+    TEXT("/"),
+    ESIOThreadOverrideOption::USE_GAME_THREAD
   );
 }
 
@@ -240,23 +255,24 @@ void URedwoodClientChatSubsystem::JoinRoom(
     return;
   }
 
-  TSharedPtr<FSocketIONative> Connection = ConnectionFor(Type, false);
-  if (!Connection.IsValid() || !Connection->bIsConnected) {
+  const ERedwoodConnection Connection = ConnectionFor(Type, false);
+  if (!IsConnected(Connection)) {
     UE_LOG(LogRedwoodChat, Error, TEXT("Not connected for that channel."));
     return;
   }
 
-  TSharedPtr<FJsonObject> Payload = MakeRequest(IsCharacterSpace(Type));
+  TSharedPtr<FJsonObject> Payload = MakeRequest();
   Payload->SetStringField(TEXT("channelType"), SerializeRoomType(Type));
   Payload->SetStringField(TEXT("channelKey"), Id);
 
   // Subscribing is a no-op that succeeds on channels that are always
   // delivered, so a caller does not have to know which kind this is.
-  Connection->Emit(
+  Client->SendRequest(
+    Connection,
     TEXT("chat:subscribe"),
     Payload,
-    [this, Type, Id](auto Response) {
-      const FString Error = ErrorOf(Response[0]->AsObject());
+    [this, Type, Id](const FRedwoodAnswer &Answer) {
+      const FString &Error = Answer.Error;
       if (!Error.IsEmpty()) {
         UE_LOG(LogRedwoodChat, Error, TEXT("Failed to join: %s"), *Error);
         return;
@@ -276,30 +292,30 @@ void URedwoodClientChatSubsystem::JoinRoom(
 void URedwoodClientChatSubsystem::JoinCustomRoom(
   FString Id, FString Password, bool bJoinAsCharacter
 ) {
-  TSharedPtr<FSocketIONative> Connection =
+  const ERedwoodConnection Connection =
     ConnectionFor(ERedwoodChatRoomType::Custom, bJoinAsCharacter);
-  if (!Connection.IsValid() || !Connection->bIsConnected) {
+  if (!IsConnected(Connection)) {
     UE_LOG(LogRedwoodChat, Error, TEXT("Not connected for that channel."));
     return;
   }
 
-  TSharedPtr<FJsonObject> Payload = MakeRequest(bJoinAsCharacter);
+  TSharedPtr<FJsonObject> Payload = MakeRequest();
   Payload->SetStringField(TEXT("name"), Id);
   Payload->SetStringField(TEXT("joinCode"), Password);
 
-  Connection->Emit(
+  Client->SendRequest(
+    Connection,
     TEXT("chat:room:join"),
     Payload,
-    [this, Id, bJoinAsCharacter](auto Response) {
-      const TSharedPtr<FJsonObject> Object = Response[0]->AsObject();
-      const FString Error = ErrorOf(Object);
+    [this, Id, bJoinAsCharacter](const FRedwoodAnswer &Answer) {
+      const FString &Error = Answer.Error;
       if (!Error.IsEmpty()) {
         UE_LOG(LogRedwoodChat, Error, TEXT("Failed to join room: %s"), *Error);
         return;
       }
 
       FString RoomId;
-      Object->TryGetStringField(TEXT("channelKey"), RoomId);
+      Answer.Object->TryGetStringField(TEXT("channelKey"), RoomId);
 
       // Remembered so later sends and leaves go back to the same space; the
       // same name can exist as both an account room and a realm room.
@@ -323,24 +339,24 @@ void URedwoodClientChatSubsystem::LeaveRoom(
     ? CustomRoomUsesCharacter.FindRef(Id)
     : IsCharacterSpace(Type);
 
-  TSharedPtr<FSocketIONative> Connection = ConnectionFor(Type, bCharacterSpace);
-  if (!Connection.IsValid() || !Connection->bIsConnected) {
+  const ERedwoodConnection Connection = ConnectionFor(Type, bCharacterSpace);
+  if (!IsConnected(Connection)) {
     return;
   }
 
-  TSharedPtr<FJsonObject> Payload = MakeRequest(bCharacterSpace);
+  TSharedPtr<FJsonObject> Payload = MakeRequest();
 
   if (Type == ERedwoodChatRoomType::Custom) {
     // Leaving a room is a membership change, not merely tuning out.
     Payload->SetStringField(TEXT("channelKey"), Id);
-    Connection->Emit(TEXT("chat:room:leave"), Payload);
+    Client->GetConnection(Connection)->Emit(TEXT("chat:room:leave"), Payload);
     CustomRoomUsesCharacter.Remove(Id);
     return;
   }
 
   Payload->SetStringField(TEXT("channelType"), SerializeRoomType(Type));
   Payload->SetStringField(TEXT("channelKey"), Id);
-  Connection->Emit(TEXT("chat:unsubscribe"), Payload);
+  Client->GetConnection(Connection)->Emit(TEXT("chat:unsubscribe"), Payload);
 }
 
 void URedwoodClientChatSubsystem::SendMessageToRoom(
@@ -360,64 +376,61 @@ void URedwoodClientChatSubsystem::SendMessageToRoom(
     ? CustomRoomUsesCharacter.FindRef(Id)
     : IsCharacterSpace(Type);
 
-  TSharedPtr<FSocketIONative> Connection = ConnectionFor(Type, bCharacterSpace);
-  if (!Connection.IsValid() || !Connection->bIsConnected) {
+  const ERedwoodConnection Connection = ConnectionFor(Type, bCharacterSpace);
+  if (!IsConnected(Connection)) {
     UE_LOG(LogRedwoodChat, Error, TEXT("Not connected for that channel."));
     return;
   }
 
-  TSharedPtr<FJsonObject> Payload = MakeRequest(bCharacterSpace);
+  TSharedPtr<FJsonObject> Payload = MakeRequest();
   Payload->SetStringField(TEXT("channelType"), SerializeRoomType(Type));
   Payload->SetStringField(TEXT("channelKey"), Id);
   Payload->SetStringField(TEXT("body"), Message);
 
-  Connection->Emit(TEXT("chat:send"), Payload, [](auto Response) {
-    const FString Error = ErrorOf(Response[0]->AsObject());
-    if (!Error.IsEmpty()) {
-      UE_LOG(LogRedwoodChat, Error, TEXT("Failed to send: %s"), *Error);
-    }
-  });
+  Client->SendRequest(
+    Connection, TEXT("chat:send"), Payload, LogError(TEXT("Failed to send"))
+  );
 }
 
 void URedwoodClientChatSubsystem::SendMessageToPlayer(
   const FString &TargetPlayerId, const FString &Message
 ) {
-  if (!Director.IsValid() || !Director->bIsConnected) {
+  if (!IsConnected(ERedwoodConnection::Director)) {
     return;
   }
 
-  TSharedPtr<FJsonObject> Payload = MakeRequest(false);
+  TSharedPtr<FJsonObject> Payload = MakeRequest();
   Payload->SetStringField(TEXT("channelType"), TEXT("direct"));
   Payload->SetStringField(TEXT("recipientId"), TargetPlayerId);
   Payload->SetStringField(TEXT("body"), Message);
 
-  Director->Emit(TEXT("chat:send"), Payload, [](auto Response) {
-    const FString Error = ErrorOf(Response[0]->AsObject());
-    if (!Error.IsEmpty()) {
-      UE_LOG(LogRedwoodChat, Error, TEXT("Failed to send: %s"), *Error);
-    }
-  });
+  Client->SendRequest(
+    ERedwoodConnection::Director,
+    TEXT("chat:send"),
+    Payload,
+    LogError(TEXT("Failed to send"))
+  );
 }
 
 void URedwoodClientChatSubsystem::SendMessageToCharacter(
   const FString &TargetCharacterId, const FString &Message
 ) {
-  if (!Realm.IsValid() || !Realm->bIsConnected) {
+  if (!IsConnected(ERedwoodConnection::Realm)) {
     UE_LOG(LogRedwoodChat, Error, TEXT("Not connected to a realm."));
     return;
   }
 
-  TSharedPtr<FJsonObject> Payload = MakeRequest(true);
+  TSharedPtr<FJsonObject> Payload = MakeRequest();
   Payload->SetStringField(TEXT("channelType"), TEXT("direct"));
   Payload->SetStringField(TEXT("recipientId"), TargetCharacterId);
   Payload->SetStringField(TEXT("body"), Message);
 
-  Realm->Emit(TEXT("chat:send"), Payload, [](auto Response) {
-    const FString Error = ErrorOf(Response[0]->AsObject());
-    if (!Error.IsEmpty()) {
-      UE_LOG(LogRedwoodChat, Error, TEXT("Failed to send: %s"), *Error);
-    }
-  });
+  Client->SendRequest(
+    ERedwoodConnection::Realm,
+    TEXT("chat:send"),
+    Payload,
+    LogError(TEXT("Failed to send"))
+  );
 }
 
 void URedwoodClientChatSubsystem::CreateCustomRoom(
@@ -426,14 +439,14 @@ void URedwoodClientChatSubsystem::CreateCustomRoom(
   bool bCreateAsCharacter,
   FRedwoodChatRoomCreatedOutputDelegate OnOutput
 ) {
-  TSharedPtr<FSocketIONative> Connection =
+  const ERedwoodConnection Connection =
     ConnectionFor(ERedwoodChatRoomType::Custom, bCreateAsCharacter);
-  if (!Connection.IsValid() || !Connection->bIsConnected) {
+  if (!IsConnected(Connection)) {
     OnOutput.ExecuteIfBound(TEXT("Not connected for that channel."), TEXT(""));
     return;
   }
 
-  TSharedPtr<FJsonObject> Payload = MakeRequest(bCreateAsCharacter);
+  TSharedPtr<FJsonObject> Payload = MakeRequest();
   Payload->SetStringField(TEXT("name"), Id);
 
   // A password means "anyone with the name and this code"; no password means
@@ -445,19 +458,19 @@ void URedwoodClientChatSubsystem::CreateCustomRoom(
     Payload->SetStringField(TEXT("joinCode"), Password);
   }
 
-  Connection->Emit(
+  Client->SendRequest(
+    Connection,
     TEXT("chat:room:create"),
     Payload,
-    [this, bCreateAsCharacter, OnOutput](auto Response) {
-      const TSharedPtr<FJsonObject> Object = Response[0]->AsObject();
-      const FString Error = ErrorOf(Object);
+    [this, bCreateAsCharacter, OnOutput](const FRedwoodAnswer &Answer) {
+      const FString &Error = Answer.Error;
 
       FString JoinCode;
-      Object->TryGetStringField(TEXT("joinCode"), JoinCode);
-
       if (Error.IsEmpty()) {
+        Answer.Object->TryGetStringField(TEXT("joinCode"), JoinCode);
+
         FString RoomId;
-        Object->TryGetStringField(TEXT("channelKey"), RoomId);
+        Answer.Object->TryGetStringField(TEXT("channelKey"), RoomId);
         CustomRoomUsesCharacter.Add(RoomId, bCreateAsCharacter);
       }
 
@@ -469,25 +482,25 @@ void URedwoodClientChatSubsystem::CreateCustomRoom(
 void URedwoodClientChatSubsystem::ListRooms(
   bool bAsCharacter, FRedwoodChatRoomListOutputDelegate OnOutput
 ) {
-  TSharedPtr<FSocketIONative> Connection =
+  const ERedwoodConnection Connection =
     ConnectionFor(ERedwoodChatRoomType::Custom, bAsCharacter);
-  if (!Connection.IsValid() || !Connection->bIsConnected) {
+  if (!IsConnected(Connection)) {
     OnOutput.ExecuteIfBound(TEXT("Not connected for that channel."), {});
     return;
   }
 
-  Connection->Emit(
+  Client->SendRequest(
+    Connection,
     TEXT("chat:room:list"),
-    MakeRequest(bAsCharacter),
-    [this, bAsCharacter, OnOutput](auto Response) {
-      const TSharedPtr<FJsonObject> Object = Response[0]->AsObject();
-      const TArray<FRedwoodChatRoom> Rooms = ParseRooms(Object);
+    MakeRequest(),
+    [this, bAsCharacter, OnOutput](const FRedwoodAnswer &Answer) {
+      const TArray<FRedwoodChatRoom> Rooms = ParseRooms(Answer.Object);
 
       for (const FRedwoodChatRoom &Room : Rooms) {
         CustomRoomUsesCharacter.Add(Room.RoomId, bAsCharacter);
       }
 
-      OnOutput.ExecuteIfBound(ErrorOf(Object), Rooms);
+      OnOutput.ExecuteIfBound(Answer.Error, Rooms);
     }
   );
 }
@@ -495,19 +508,19 @@ void URedwoodClientChatSubsystem::ListRooms(
 void URedwoodClientChatSubsystem::ListRoomInvites(
   bool bAsCharacter, FRedwoodChatRoomListOutputDelegate OnOutput
 ) {
-  TSharedPtr<FSocketIONative> Connection =
+  const ERedwoodConnection Connection =
     ConnectionFor(ERedwoodChatRoomType::Custom, bAsCharacter);
-  if (!Connection.IsValid() || !Connection->bIsConnected) {
+  if (!IsConnected(Connection)) {
     OnOutput.ExecuteIfBound(TEXT("Not connected for that channel."), {});
     return;
   }
 
-  Connection->Emit(
+  Client->SendRequest(
+    Connection,
     TEXT("chat:room:list-invites"),
-    MakeRequest(bAsCharacter),
-    [OnOutput](auto Response) {
-      const TSharedPtr<FJsonObject> Object = Response[0]->AsObject();
-      OnOutput.ExecuteIfBound(ErrorOf(Object), ParseRooms(Object));
+    MakeRequest(),
+    [OnOutput](const FRedwoodAnswer &Answer) {
+      OnOutput.ExecuteIfBound(Answer.Error, ParseRooms(Answer.Object));
     }
   );
 }
@@ -515,21 +528,29 @@ void URedwoodClientChatSubsystem::ListRoomInvites(
 void URedwoodClientChatSubsystem::RespondToRoomInvite(
   FString RoomId, bool bAsCharacter, bool bAccept
 ) {
-  TSharedPtr<FSocketIONative> Connection =
+  const ERedwoodConnection Connection =
     ConnectionFor(ERedwoodChatRoomType::Custom, bAsCharacter);
-  if (!Connection.IsValid() || !Connection->bIsConnected) {
+  if (!IsConnected(Connection)) {
     return;
   }
 
-  TSharedPtr<FJsonObject> Payload = MakeRequest(bAsCharacter);
+  TSharedPtr<FJsonObject> Payload = MakeRequest();
   Payload->SetStringField(TEXT("channelKey"), RoomId);
   Payload->SetBoolField(TEXT("accept"), bAccept);
 
-  Connection->Emit(
+  Client->SendRequest(
+    Connection,
     TEXT("chat:room:respond-to-invite"),
     Payload,
-    [this, RoomId, bAsCharacter, bAccept](auto Response) {
-      if (bAccept && ErrorOf(Response[0]->AsObject()).IsEmpty()) {
+    [this, RoomId, bAsCharacter, bAccept](const FRedwoodAnswer &Answer) {
+      if (!Answer.Error.IsEmpty()) {
+        UE_LOG(
+          LogRedwoodChat,
+          Error,
+          TEXT("Failed to respond to the invitation: %s"),
+          *Answer.Error
+        );
+      } else if (bAccept) {
         CustomRoomUsesCharacter.Add(RoomId, bAsCharacter);
       }
     }
@@ -539,22 +560,22 @@ void URedwoodClientChatSubsystem::RespondToRoomInvite(
 void URedwoodClientChatSubsystem::InviteToRoom(
   FString RoomId, bool bAsCharacter, FString MemberId
 ) {
-  TSharedPtr<FSocketIONative> Connection =
+  const ERedwoodConnection Connection =
     ConnectionFor(ERedwoodChatRoomType::Custom, bAsCharacter);
-  if (!Connection.IsValid() || !Connection->bIsConnected) {
+  if (!IsConnected(Connection)) {
     return;
   }
 
-  TSharedPtr<FJsonObject> Payload = MakeRequest(bAsCharacter);
+  TSharedPtr<FJsonObject> Payload = MakeRequest();
   Payload->SetStringField(TEXT("channelKey"), RoomId);
   Payload->SetStringField(TEXT("memberId"), MemberId);
 
-  Connection->Emit(TEXT("chat:room:invite"), Payload, [](auto Response) {
-    const FString Error = ErrorOf(Response[0]->AsObject());
-    if (!Error.IsEmpty()) {
-      UE_LOG(LogRedwoodChat, Error, TEXT("Failed to invite: %s"), *Error);
-    }
-  });
+  Client->SendRequest(
+    Connection,
+    TEXT("chat:room:invite"),
+    Payload,
+    LogError(TEXT("Failed to invite"))
+  );
 }
 
 void URedwoodClientChatSubsystem::GetHistory(
@@ -567,58 +588,62 @@ void URedwoodClientChatSubsystem::GetHistory(
     ? CustomRoomUsesCharacter.FindRef(Id)
     : IsCharacterSpace(Type);
 
-  TSharedPtr<FSocketIONative> Connection = ConnectionFor(Type, bCharacterSpace);
-  if (!Connection.IsValid() || !Connection->bIsConnected) {
+  const ERedwoodConnection Connection = ConnectionFor(Type, bCharacterSpace);
+  if (!IsConnected(Connection)) {
     OnOutput.ExecuteIfBound(TEXT("Not connected for that channel."), {});
     return;
   }
 
-  TSharedPtr<FJsonObject> Payload = MakeRequest(bCharacterSpace);
+  TSharedPtr<FJsonObject> Payload = MakeRequest();
   Payload->SetStringField(TEXT("channelType"), SerializeRoomType(Type));
   Payload->SetStringField(TEXT("channelKey"), Id);
   if (!Before.IsEmpty()) {
     Payload->SetStringField(TEXT("before"), Before);
   }
 
-  Connection->Emit(TEXT("chat:history"), Payload, [OnOutput](auto Response) {
-    const TSharedPtr<FJsonObject> Object = Response[0]->AsObject();
+  Client->SendRequest(
+    Connection,
+    TEXT("chat:history"),
+    Payload,
+    [OnOutput](const FRedwoodAnswer &Answer) {
+      TArray<FRedwoodChatMessage> Messages;
+      const TArray<TSharedPtr<FJsonValue>> *Values;
+      if (Answer.Object.IsValid() &&
+          Answer.Object->TryGetArrayField(TEXT("messages"), Values)) {
+        for (const TSharedPtr<FJsonValue> &Value : *Values) {
+          const TSharedPtr<FJsonObject> Entry = Value->AsObject();
+          if (!Entry.IsValid()) {
+            continue;
+          }
 
-    TArray<FRedwoodChatMessage> Messages;
-    const TArray<TSharedPtr<FJsonValue>> *Values;
-    if (Object->TryGetArrayField(TEXT("messages"), Values)) {
-      for (const TSharedPtr<FJsonValue> &Value : *Values) {
-        const TSharedPtr<FJsonObject> Entry = Value->AsObject();
-        if (!Entry.IsValid()) {
-          continue;
+          FRedwoodChatMessage Message;
+          Entry->TryGetStringField(TEXT("messageId"), Message.MessageId);
+          Entry->TryGetStringField(TEXT("senderId"), Message.Sender.PlayerId);
+          Entry->TryGetStringField(TEXT("senderName"), Message.Sender.Nickname);
+          Entry->TryGetStringField(TEXT("body"), Message.Message);
+          Message.Timestamp = ParseTimestamp(Entry);
+
+          FString ChannelTypeString;
+          Entry->TryGetStringField(TEXT("channelType"), ChannelTypeString);
+          Entry->TryGetStringField(TEXT("channelKey"), Message.Room.RedwoodId);
+          Message.Room.Type = ParseRoomType(ChannelTypeString);
+          Message.Room.CompleteRoomId = FString::Printf(
+            TEXT("%s|%s"), *ChannelTypeString, *Message.Room.RedwoodId
+          );
+
+          Messages.Add(Message);
         }
-
-        FRedwoodChatMessage Message;
-        Entry->TryGetStringField(TEXT("messageId"), Message.MessageId);
-        Entry->TryGetStringField(TEXT("senderId"), Message.Sender.PlayerId);
-        Entry->TryGetStringField(TEXT("senderName"), Message.Sender.Nickname);
-        Entry->TryGetStringField(TEXT("body"), Message.Message);
-        Message.Timestamp = ParseTimestamp(Entry);
-
-        FString ChannelTypeString;
-        Entry->TryGetStringField(TEXT("channelType"), ChannelTypeString);
-        Entry->TryGetStringField(TEXT("channelKey"), Message.Room.RedwoodId);
-        Message.Room.Type = ParseRoomType(ChannelTypeString);
-        Message.Room.CompleteRoomId = FString::Printf(
-          TEXT("%s|%s"), *ChannelTypeString, *Message.Room.RedwoodId
-        );
-
-        Messages.Add(Message);
       }
-    }
 
-    OnOutput.ExecuteIfBound(ErrorOf(Object), Messages);
-  });
+      OnOutput.ExecuteIfBound(Answer.Error, Messages);
+    }
+  );
 }
 
 void URedwoodClientChatSubsystem::GetUnreadSummary(
   FRedwoodChatUnreadOutputDelegate OnOutput
 ) {
-  if (!Director.IsValid() || !Director->bIsConnected) {
+  if (!IsConnected(ERedwoodConnection::Director)) {
     OnOutput.ExecuteIfBound(TEXT("Not connected to the Director."), {});
     return;
   }
@@ -630,12 +655,13 @@ void URedwoodClientChatSubsystem::GetUnreadSummary(
   TSharedPtr<TArray<FRedwoodChatUnreadChannel>> Merged =
     MakeShared<TArray<FRedwoodChatUnreadChannel>>();
 
-  const bool bAskRealm = Realm.IsValid() && Realm->bIsConnected;
+  const bool bAskRealm = IsConnected(ERedwoodConnection::Realm);
 
   auto Collect = [](const TSharedPtr<FJsonObject> &Object,
                     TArray<FRedwoodChatUnreadChannel> &Out) {
     const TArray<TSharedPtr<FJsonValue>> *Values;
-    if (!Object->TryGetArrayField(TEXT("channels"), Values)) {
+    if (!Object.IsValid() ||
+        !Object->TryGetArrayField(TEXT("channels"), Values)) {
       return;
     }
 
@@ -669,27 +695,30 @@ void URedwoodClientChatSubsystem::GetUnreadSummary(
     }
   };
 
-  Director->Emit(
+  Client->SendRequest(
+    ERedwoodConnection::Director,
     TEXT("chat:unread-summary"),
-    MakeRequest(false),
-    [this, Merged, bAskRealm, Collect, OnOutput](auto Response) {
-      const TSharedPtr<FJsonObject> Object = Response[0]->AsObject();
-      const FString Error = ErrorOf(Object);
-      Collect(Object, *Merged);
+    MakeRequest(),
+    [this, Merged, bAskRealm, Collect, OnOutput](const FRedwoodAnswer &Answer) {
+      Collect(Answer.Object, *Merged);
 
-      if (!bAskRealm) {
-        OnOutput.ExecuteIfBound(Error, *Merged);
+      if (!bAskRealm || !Client.IsValid()) {
+        OnOutput.ExecuteIfBound(Answer.Error, *Merged);
         return;
       }
 
-      Realm->Emit(
+      const FString DirectorError = Answer.Error;
+      Client->SendRequest(
+        ERedwoodConnection::Realm,
         TEXT("chat:unread-summary"),
-        MakeRequest(true),
-        [Merged, Collect, OnOutput](auto RealmResponse) {
-          const TSharedPtr<FJsonObject> RealmObject =
-            RealmResponse[0]->AsObject();
-          Collect(RealmObject, *Merged);
-          OnOutput.ExecuteIfBound(ErrorOf(RealmObject), *Merged);
+        MakeRequest(),
+        [Merged, Collect, DirectorError, OnOutput](
+          const FRedwoodAnswer &RealmAnswer
+        ) {
+          Collect(RealmAnswer.Object, *Merged);
+          OnOutput.ExecuteIfBound(
+            DirectorError.IsEmpty() ? RealmAnswer.Error : DirectorError, *Merged
+          );
         }
       );
     }
@@ -703,15 +732,15 @@ void URedwoodClientChatSubsystem::MarkRead(
     ? CustomRoomUsesCharacter.FindRef(Id)
     : IsCharacterSpace(Type);
 
-  TSharedPtr<FSocketIONative> Connection = ConnectionFor(Type, bCharacterSpace);
-  if (!Connection.IsValid() || !Connection->bIsConnected) {
+  const ERedwoodConnection Connection = ConnectionFor(Type, bCharacterSpace);
+  if (!IsConnected(Connection)) {
     return;
   }
 
-  TSharedPtr<FJsonObject> Payload = MakeRequest(bCharacterSpace);
+  TSharedPtr<FJsonObject> Payload = MakeRequest();
   Payload->SetStringField(TEXT("channelType"), SerializeRoomType(Type));
   Payload->SetStringField(TEXT("channelKey"), Id);
   Payload->SetStringField(TEXT("upToMessageId"), UpToMessageId);
 
-  Connection->Emit(TEXT("chat:mark-read"), Payload);
+  Client->GetConnection(Connection)->Emit(TEXT("chat:mark-read"), Payload);
 }

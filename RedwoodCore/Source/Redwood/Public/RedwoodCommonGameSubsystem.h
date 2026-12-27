@@ -95,6 +95,14 @@ public:
   UFUNCTION(BlueprintPure, Category = "Redwood")
   static bool ShouldUseBackend(UWorld *World);
 
+  /**
+   * Whether an error means that the backend didn't answer: the connection was
+   * lost, or it took too long. What was asked for may have been done, so look
+   * before you ask again.
+   */
+  UFUNCTION(BlueprintPure, Category = "Redwood")
+  static bool IsUnansweredError(const FString &Error);
+
   static ERedwoodFriendListType ParseFriendListType(FString StringValue);
 
   static ERedwoodGuildInviteType ParseGuildInviteType(FString StringValue);

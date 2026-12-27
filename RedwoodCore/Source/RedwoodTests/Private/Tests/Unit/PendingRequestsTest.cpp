@@ -2,6 +2,7 @@
 
 #include "Misc/AutomationTest.h"
 
+#include "RedwoodCommonGameSubsystem.h"
 #include "RedwoodPendingRequests.h"
 #include "RedwoodRequests.h"
 
@@ -133,5 +134,14 @@ bool FPendingRequestsTest::RunTest(const FString &Parameters) {
     Ended.Add(Describe(TEXT("o"), Answer));
   });
   Took(TEXT("Ends at once without a socket"), {TEXT("o:not sent")});
+  // Games can tell an answer that never came from a refusal.
+  for (const TCHAR *Error :
+       {RedwoodRequestErrors::ConnectionLost, RedwoodRequestErrors::NoAnswer}) {
+    TestTrue(Error, URedwoodCommonGameSubsystem::IsUnansweredError(Error));
+  }
+  for (const TCHAR *Error : {TEXT(""), TEXT("Not connected to Realm.")}) {
+    TestFalse(Error, URedwoodCommonGameSubsystem::IsUnansweredError(Error));
+  }
+
   return true;
 }
