@@ -56,10 +56,13 @@ public:
   UPROPERTY(BlueprintAssignable, Category = "Redwood")
   FRedwoodConnectionAuthFailedDynamicDelegate OnDirectorAuthFailed;
 
-  // There is no realm established delegate; you'll have to reinitialize
-  // the realm connection from the director to restart the handshake.
   UPROPERTY(BlueprintAssignable, Category = "Redwood")
   FRedwoodDynamicDelegate OnRealmConnectionLost;
+
+  // The player is logged in to the realm again, with the same character. That
+  // happens by itself; there is no need to initialize the connection again.
+  UPROPERTY(BlueprintAssignable, Category = "Redwood")
+  FRedwoodDynamicDelegate OnRealmConnectionReestablished;
 
   UPROPERTY(BlueprintAssignable, Category = "Redwood")
   FRedwoodConnectionAuthFailedDynamicDelegate OnRealmAuthFailed;
@@ -437,6 +440,9 @@ private:
 
   UFUNCTION()
   void HandleOnRealmConnectionLost();
+
+  UFUNCTION()
+  void HandleOnRealmConnectionReestablished();
 
   UFUNCTION()
   void HandleOnRealmAuthFailed(FString Message);

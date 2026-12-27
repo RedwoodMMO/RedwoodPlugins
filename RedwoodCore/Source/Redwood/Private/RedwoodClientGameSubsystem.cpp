@@ -47,6 +47,9 @@ void URedwoodClientGameSubsystem::Initialize(
     ClientInterface->OnRealmConnectionLost.AddDynamic(
       this, &URedwoodClientGameSubsystem::HandleOnRealmConnectionLost
     );
+    ClientInterface->OnRealmConnectionReestablished.AddDynamic(
+      this, &URedwoodClientGameSubsystem::HandleOnRealmConnectionReestablished
+    );
     ClientInterface->OnRealmAuthFailed.AddDynamic(
       this, &URedwoodClientGameSubsystem::HandleOnRealmAuthFailed
     );
@@ -1280,6 +1283,10 @@ void URedwoodClientGameSubsystem::HandleOnDirectorAuthFailed(FString Message) {
 
 void URedwoodClientGameSubsystem::HandleOnRealmConnectionLost() {
   OnRealmConnectionLost.Broadcast();
+}
+
+void URedwoodClientGameSubsystem::HandleOnRealmConnectionReestablished() {
+  OnRealmConnectionReestablished.Broadcast();
 }
 
 void URedwoodClientGameSubsystem::HandleOnRealmAuthFailed(FString Message) {

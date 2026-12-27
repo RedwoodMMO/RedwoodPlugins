@@ -69,6 +69,7 @@ public:
 
   FRedwoodDynamicDelegate OnDirectorConnectionLost;
   FRedwoodDynamicDelegate OnDirectorConnectionReestablished;
+  // The backend refused to log the player in again
   FRedwoodConnectionAuthFailedDynamicDelegate OnDirectorAuthFailed;
   FRedwoodDynamicDelegate OnRealmConnectionLost;
   FRedwoodDynamicDelegate OnRealmConnectionReestablished;
@@ -96,6 +97,7 @@ public:
 
   FString GetNickname();
 
+  // Also ends a login that isn't through yet
   void Logout();
 
   bool IsLoggedIn();
@@ -416,14 +418,69 @@ private:
   TSharedPtr<FSocketIONative> Realm;
   TSharedPtr<FRedwoodRequests> Requests;
 
+  // Sends a request with the time limit from the settings.
+  void SendRequest(
+    const TSharedPtr<FSocketIONative> &Socket,
+    const TCHAR *Event,
+    const TSharedPtr<FJsonObject> &Message,
+    FRedwoodPendingRequests::FCallback Callback
+  );
+
+  // For the sockets' callbacks to call last: the game can open another
+  // connection from here, which deletes the callback.
+  void HandleDirectorLost();
+  void HandleRealmLost();
+
+  // Ends a connection for good, with the requests on it.
+  void CloseConnection(TSharedPtr<FSocketIONative> &Socket);
+
+  // A login that was started later, or a logout, takes the place of the ones
+  // before it: their answers don't count any more.
+  int32 LastLogin = 0;
+  bool IsLatestLogin(
+    int32 LoginId, const FRedwoodAuthUpdateDelegate &OnUpdate
+  );
+  void SendLogin(
+    const TSharedPtr<FJsonObject> &Payload,
+    const FString &Username,
+    bool bRememberMe,
+    TFunction<void(const FString &Error, bool bCanceled)> OnUnanswered,
+    FRedwoodAuthUpdateDelegate OnUpdate
+  );
+  void FinishProviderLogin(
+    const TCHAR *Event,
+    const FString &State,
+    bool bRememberMe,
+    int32 LoginId,
+    FRedwoodAuthUpdateDelegate OnUpdate
+  );
+  void SaveLogin(const FString &Username, const FString &Token);
+
+  // Logs the player in again after a reconnect, until it is answered.
+  UFUNCTION()
+  void BeginDirectorReauthentication();
+  FTimerHandle DirectorReauthenticationTimer;
+  int32 DirectorReauthenticationAttempts = 0;
+  bool bRememberLogin = false;
+
   void InitiateRealmHandshake(
     FRedwoodRealm InRealm, FRedwoodSocketConnectedDelegate OnRealmConnected
   );
+  // For a token that lets the player log in to a realm.
+  void RequestRealmToken(
+    const FString &RealmId, FRedwoodPendingRequests::FCallback Callback
+  );
+  // Tells whoever asked for the realm connection how it went, once.
+  void EndRealmHandshake(const FString &Error);
+  // Bound until the first handshake with a realm is through
+  FRedwoodSocketConnectedDelegate OnFirstRealmHandshake;
+  int32 LastRealmHandshake = 0;
+  int32 RealmReauthenticationAttempts = 0;
+  void RetryRealmReauthentication();
+  void HandleRealmRefused(const FString &Error);
   void BindRealmEvents();
   void SelectCharacterOnRealm(TFunction<void()> OnSelected = nullptr);
-  void FinalizeRealmHandshake(
-    FString Token, FRedwoodSocketConnectedDelegate OnRealmConnected
-  );
+  void FinalizeRealmHandshake(const FString &Token);
 
   UFUNCTION()
   void BeginRealmReauthentication();

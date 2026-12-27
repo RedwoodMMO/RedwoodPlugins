@@ -92,6 +92,13 @@ public:
   UPROPERTY(config, EditAnywhere, BlueprintReadWrite, Category = "General")
   bool bAutoConnectToServers = true;
 
+  /**
+   * How long a client waits for the answer to a request (seconds). The backend's
+   * own steps give up after 10 seconds, so its answer comes first.
+   */
+  UPROPERTY(config, EditAnywhere, BlueprintReadWrite, Category = "General")
+  float RequestTimeout = 15.f;
+
   /** The number of times to ping a server (using the minimum response) */
   UPROPERTY(config, EditAnywhere, BlueprintReadWrite, Category = "General")
   int PingAttempts = 3;

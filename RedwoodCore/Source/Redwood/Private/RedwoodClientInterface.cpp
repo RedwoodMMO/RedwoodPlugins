@@ -43,6 +43,22 @@ static FString GetDirectorOriginAsHttp() {
   return Uri;
 }
 
+// How long to wait before trying to log in again when nobody answered.
+static float GetRetrySeconds(int32 Attempt) {
+  return FMath::Min(2.f * (1 << FMath::Clamp(Attempt, 0, 3)), 15.f);
+}
+
+static void EndLogin(
+  const FRedwoodAuthUpdateDelegate &OnUpdate,
+  ERedwoodAuthUpdateType Type,
+  const FString &Message
+) {
+  FRedwoodAuthUpdate Update;
+  Update.Type = Type;
+  Update.Message = Message;
+  OnUpdate.ExecuteIfBound(Update);
+}
+
 } // namespace
 
 void URedwoodClientInterface::Deinitialize() {
@@ -56,19 +72,40 @@ void URedwoodClientInterface::Deinitialize() {
     Sagas->Shutdown();
   }
 
-  if (Director.IsValid()) {
-    Director->ClearAllCallbacks();
-    Director->Disconnect();
-    ISocketIOClientModule::Get().ReleaseNativePointer(Director);
-    Director = nullptr;
-  }
+  TimerManager.ClearTimer(DirectorReauthenticationTimer);
+  TimerManager.ClearTimer(ReauthenticationAttemptTimer);
+  OnFirstRealmHandshake.Unbind();
 
-  if (Realm.IsValid()) {
-    Realm->ClearAllCallbacks();
-    Realm->Disconnect();
-    ISocketIOClientModule::Get().ReleaseNativePointer(Realm);
-    Realm = nullptr;
+  CloseConnection(Director);
+  CloseConnection(Realm);
+}
+
+void URedwoodClientInterface::CloseConnection(
+  TSharedPtr<FSocketIONative> &Socket
+) {
+  if (!Socket.IsValid()) {
+    return;
   }
+  // Out of the way first, because a callback can open a new one.
+  const TSharedPtr<FSocketIONative> Closing = MoveTemp(Socket);
+  Socket = nullptr;
+  Closing->ClearAllCallbacks();
+  Closing->Disconnect();
+  ISocketIOClientModule::Get().ReleaseNativePointer(Closing);
+  GetRequests().ConnectionLost(Closing);
+}
+
+void URedwoodClientInterface::SendRequest(
+  const TSharedPtr<FSocketIONative> &Socket,
+  const TCHAR *Event,
+  const TSharedPtr<FJsonObject> &Message,
+  FRedwoodPendingRequests::FCallback Callback
+) {
+  FRedwoodRequest Request;
+  Request.Event = Event;
+  Request.Message = Message;
+  Request.TimeoutSeconds = GetDefault<URedwoodSettings>()->RequestTimeout;
+  GetRequests().Send(Socket, MoveTemp(Request), MoveTemp(Callback));
 }
 
 FRedwoodRequests &URedwoodClientInterface::GetRequests() {
@@ -105,10 +142,17 @@ TStatId URedwoodClientInterface::GetStatId() const {
 void URedwoodClientInterface::InitializeDirectorConnection(
   FRedwoodSocketConnectedDelegate OnDirectorConnected
 ) {
+  // The player isn't logged in on the new connection
+  LastLogin++;
+  bAuthenticated = false;
+  TimerManager.ClearTimer(DirectorReauthenticationTimer);
+  CloseConnection(Director);
+
   Director = ISocketIOClientModule::Get().NewValidNativePointer(
     false, GetDefault<URedwoodSettings>()->bVerifyTLSCertificate
   );
   bSentDirectorConnected = false;
+  bDirectorDisconnected = true;
 
   GetPlugins()->BindEvents(Director, ERedwoodPluginHost::Director);
   GetSagas()->BindEvents(Director);
@@ -148,7 +192,6 @@ void URedwoodClientInterface::InitializeDirectorConnection(
       );
     } else if (!bDirectorDisconnected) {
       bDirectorDisconnected = true;
-      bAuthenticated = false;
       UE_LOG(
         LogRedwood,
         Error,
@@ -157,8 +200,7 @@ void URedwoodClientInterface::InitializeDirectorConnection(
         ),
         *Uri
       );
-      GetRequests().ConnectionLost(Director);
-      OnDirectorConnectionLost.Broadcast();
+      HandleDirectorLost();
     }
   };
 
@@ -176,50 +218,100 @@ void URedwoodClientInterface::InitializeDirectorConnection(
       UE_LOG(LogRedwood, Log, TEXT("Connected to Director at %s"), *Uri);
     } else {
       UE_LOG(
-        LogRedwood,
-        Log,
-        TEXT(
-          "Reestablished connection to Director at %s, attempting to reauthenticate."
-        ),
-        *Uri
+        LogRedwood, Log, TEXT("Reestablished connection to Director at %s"), *Uri
       );
-
-      Login(
-        PlayerId,
-        AuthToken,
-        "local",
-        true,
-        FRedwoodAuthUpdateDelegate::CreateLambda([this, OnDirectorConnected](
-                                                   const FRedwoodAuthUpdate
-                                                     &Update
-                                                 ) {
-          if (Update.Type == ERedwoodAuthUpdateType::Success) {
-            UE_LOG(
-              LogRedwood,
-              Log,
-              TEXT(
-                "Reauthenticated connection with Director, calling connection reestablished."
-              )
-            );
-            OnDirectorConnectionReestablished.Broadcast();
-          } else {
-            UE_LOG(
-              LogRedwood,
-              Error,
-              TEXT("Could not reauthenticate connection with Director: %s"),
-              *Update.Message
-            );
-            OnDirectorAuthFailed.Broadcast(Update.Message);
-          }
-        }),
-        true
-      );
+      DirectorReauthenticationAttempts = 0;
+      BeginDirectorReauthentication();
     }
   };
 
   UE_LOG(LogRedwood, Log, TEXT("Connecting to Director at %s"), *Uri);
 
   Director->Connect(*Uri);
+}
+
+void URedwoodClientInterface::HandleDirectorLost() {
+  bAuthenticated = false;
+  TimerManager.ClearTimer(DirectorReauthenticationTimer);
+  GetRequests().ConnectionLost(Director);
+  OnDirectorConnectionLost.Broadcast();
+}
+
+void URedwoodClientInterface::HandleRealmLost() {
+  bRealmAuthenticated = false;
+  bSelectingCharacter = false;
+  TimerManager.ClearTimer(ReauthenticationAttemptTimer);
+  GetRequests().ConnectionLost(Realm);
+  OnRealmConnectionLost.Broadcast();
+}
+
+void URedwoodClientInterface::BeginDirectorReauthentication() {
+  TimerManager.ClearTimer(DirectorReauthenticationTimer);
+  if (!IsDirectorConnected() || IsLoggedIn()) {
+    // The next reconnect starts it again, or the game was faster.
+    return;
+  }
+  if (PlayerId.IsEmpty() || AuthToken.IsEmpty()) {
+    // Nobody was logged in
+    OnDirectorConnectionReestablished.Broadcast();
+    return;
+  }
+
+  TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
+  Payload->SetStringField(TEXT("username"), PlayerId);
+  Payload->SetStringField(TEXT("secret"), AuthToken);
+  Payload->SetStringField(TEXT("provider"), TEXT("local"));
+  Payload->SetBoolField(TEXT("bypassProviderCheck"), true);
+
+  SendLogin(
+    Payload,
+    PlayerId,
+    bRememberLogin,
+    [this](const FString &Error, bool bCanceled) {
+      if (bCanceled || !IsDirectorConnected()) {
+        return;
+      }
+      const float Seconds = GetRetrySeconds(DirectorReauthenticationAttempts++);
+      UE_LOG(
+        LogRedwood,
+        Warning,
+        TEXT(
+          "Could not reauthenticate connection with Director, trying again in %.0f seconds: %s"
+        ),
+        Seconds,
+        *Error
+      );
+      TimerManager.SetTimer(
+        DirectorReauthenticationTimer,
+        this,
+        &URedwoodClientInterface::BeginDirectorReauthentication,
+        Seconds,
+        false
+      );
+    },
+    FRedwoodAuthUpdateDelegate::CreateLambda(
+      [this](const FRedwoodAuthUpdate &Update) {
+        if (Update.Type == ERedwoodAuthUpdateType::Success) {
+          UE_LOG(
+            LogRedwood,
+            Log,
+            TEXT(
+              "Reauthenticated connection with Director, calling connection reestablished."
+            )
+          );
+          OnDirectorConnectionReestablished.Broadcast();
+        } else {
+          UE_LOG(
+            LogRedwood,
+            Error,
+            TEXT("Could not reauthenticate connection with Director: %s"),
+            *Update.Message
+          );
+          OnDirectorAuthFailed.Broadcast(Update.Message);
+        }
+      }
+    )
+  );
 }
 
 bool URedwoodClientInterface::IsDirectorConnected() {
@@ -374,60 +466,75 @@ void URedwoodClientInterface::Register(
   Payload->SetStringField(TEXT("username"), Username);
   Payload->SetStringField(TEXT("password"), Password);
 
-  Director->Emit(
+  SendRequest(
+    Director,
     TEXT("player:register:username"),
     Payload,
-    [this, OnUpdate](auto Response) {
-      TSharedPtr<FJsonObject> MessageStruct = Response[0]->AsObject();
-      PlayerId = MessageStruct->GetStringField(TEXT("playerId"));
-      FString Error = MessageStruct->GetStringField(TEXT("error"));
-
-      FRedwoodAuthUpdate Update;
-
-      if (Error.IsEmpty()) {
-        Update.Type = ERedwoodAuthUpdateType::Success;
-        Update.Message = TEXT("");
-      } else if (Error == "Must verify account") {
-        OnAccountVerified = OnUpdate;
-        Update.Type = ERedwoodAuthUpdateType::MustVerifyAccount;
-        Update.Message = TEXT("");
-      } else {
-        Update.Type = ERedwoodAuthUpdateType::Error;
-        Update.Message = Error;
+    [this, OnUpdate](const FRedwoodAnswer &Answer) {
+      if (!Answer.Object.IsValid()) {
+        EndLogin(OnUpdate, ERedwoodAuthUpdateType::Error, Answer.Error);
+        return;
       }
+      PlayerId = Answer.Object->GetStringField(TEXT("playerId"));
 
-      OnUpdate.ExecuteIfBound(Update);
+      if (Answer.Error.IsEmpty()) {
+        EndLogin(OnUpdate, ERedwoodAuthUpdateType::Success, FString());
+      } else if (Answer.Error == TEXT("Must verify account")) {
+        OnAccountVerified = OnUpdate;
+        EndLogin(
+          OnUpdate, ERedwoodAuthUpdateType::MustVerifyAccount, FString()
+        );
+      } else {
+        EndLogin(OnUpdate, ERedwoodAuthUpdateType::Error, Answer.Error);
+      }
     }
   );
 }
 
 void URedwoodClientInterface::Logout() {
-  if (IsLoggedIn()) {
+  // Logins that aren't through don't count any more
+  LastLogin++;
+  TimerManager.ClearTimer(DirectorReauthenticationTimer);
+
+  // Not only if IsLoggedIn(), which is false while reconnecting
+  if (!PlayerId.IsEmpty() && !AuthToken.IsEmpty()) {
     TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
     Payload->SetStringField(TEXT("playerId"), PlayerId);
 
-    if (Director.IsValid() && Director->bIsConnected) {
+    if (IsDirectorConnected()) {
       Director->Emit(TEXT("player:logout"), Payload);
     }
 
-    if (Realm.IsValid() && Realm->bIsConnected) {
+    if (IsRealmConnected()) {
       Realm->Emit(TEXT("realm:auth:player:logout"), Payload);
-      Realm->Disconnect();
     }
-    bRealmAuthenticated = false;
 
     PlayerId = TEXT("");
     AuthToken = TEXT("");
+    bAuthenticated = false;
+    bRealmAuthenticated = false;
+    bSelectingCharacter = false;
 
-    URedwoodSaveGame *SaveGame = Cast<URedwoodSaveGame>(
-      UGameplayStatics::CreateSaveGameObject(URedwoodSaveGame::StaticClass())
-    );
-
-    UGameplayStatics::SaveGameToSlot(SaveGame, TEXT("RedwoodSaveGame"), 0);
-
-    // They were made as the player who left
-    GetRequests().EndAll();
+    SaveLogin(TEXT(""), TEXT(""));
   }
+
+  TimerManager.ClearTimer(ReauthenticationAttemptTimer);
+  CloseConnection(Realm);
+
+  // They were made as the player who left
+  GetRequests().EndAll();
+  EndRealmHandshake(TEXT("Logged out."));
+}
+
+void URedwoodClientInterface::SaveLogin(
+  const FString &Username, const FString &Token
+) {
+  URedwoodSaveGame *SaveGame = Cast<URedwoodSaveGame>(
+    UGameplayStatics::CreateSaveGameObject(URedwoodSaveGame::StaticClass())
+  );
+  SaveGame->Username = Username;
+  SaveGame->AuthToken = Token;
+  UGameplayStatics::SaveGameToSlot(SaveGame, TEXT("RedwoodSaveGame"), 0);
 }
 
 bool URedwoodClientInterface::IsLoggedIn() {
@@ -508,52 +615,134 @@ void URedwoodClientInterface::Login(
     Payload->SetBoolField(TEXT("bypassProviderCheck"), true);
   }
 
-  Director->Emit(
-    TEXT("player:login:username"),
+  SendLogin(
     Payload,
-    [this, Username, bRememberMe, OnUpdate](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-      PlayerId = MessageObject->GetStringField(TEXT("playerId"));
-      AuthToken = MessageObject->GetStringField(TEXT("token"));
-      Nickname = MessageObject->GetStringField(TEXT("nickname"));
+    Username,
+    bRememberMe,
+    [OnUpdate](const FString &Error, bool bCanceled) {
+      EndLogin(OnUpdate, ERedwoodAuthUpdateType::Error, Error);
+    },
+    OnUpdate
+  );
+}
 
-      FRedwoodAuthUpdate Update;
+bool URedwoodClientInterface::IsLatestLogin(
+  int32 LoginId, const FRedwoodAuthUpdateDelegate &OnUpdate
+) {
+  if (LoginId == LastLogin) {
+    return true;
+  }
+  EndLogin(OnUpdate, ERedwoodAuthUpdateType::Error, TEXT("Login canceled."));
+  return false;
+}
 
-      if (Error.IsEmpty()) {
-        Update.Type = ERedwoodAuthUpdateType::Success;
-        Update.Message = TEXT("");
+void URedwoodClientInterface::SendLogin(
+  const TSharedPtr<FJsonObject> &Payload,
+  const FString &Username,
+  bool bRememberMe,
+  TFunction<void(const FString &Error, bool bCanceled)> OnUnanswered,
+  FRedwoodAuthUpdateDelegate OnUpdate
+) {
+  const int32 LoginId = ++LastLogin;
+  TimerManager.ClearTimer(DirectorReauthenticationTimer);
 
+  FRedwoodRequest Request;
+  Request.Event = TEXT("player:login:username");
+  Request.Message = Payload;
+  Request.TimeoutSeconds = GetDefault<URedwoodSettings>()->RequestTimeout;
+  Request.OnAnswer = [this, LoginId](const FRedwoodAnswer &Answer) {
+    // The player logged out before the login was through, so the backend has to
+    // hear it now.
+    if (LoginId != LastLogin && PlayerId.IsEmpty() && IsDirectorConnected() &&
+        Answer.Object.IsValid() && Answer.Error.IsEmpty()) {
+      TSharedPtr<FJsonObject> LogoutPayload = MakeShareable(new FJsonObject);
+      LogoutPayload->SetStringField(
+        TEXT("playerId"), Answer.Object->GetStringField(TEXT("playerId"))
+      );
+      Director->Emit(TEXT("player:logout"), LogoutPayload);
+    }
+  };
+
+  GetRequests().Send(
+    Director,
+    MoveTemp(Request),
+    [this, LoginId, Username, bRememberMe, OnUnanswered, OnUpdate](
+      const FRedwoodAnswer &Answer
+    ) {
+      if (LoginId != LastLogin) {
+        OnUnanswered(TEXT("Login canceled."), true);
+        return;
+      }
+      if (!Answer.Object.IsValid()) {
+        // Not a refusal, so the saved login stays
+        OnUnanswered(Answer.Error, false);
+        return;
+      }
+      PlayerId = Answer.Object->GetStringField(TEXT("playerId"));
+      AuthToken = Answer.Object->GetStringField(TEXT("token"));
+      Nickname = Answer.Object->GetStringField(TEXT("nickname"));
+
+      if (Answer.Error.IsEmpty()) {
         bAuthenticated = true;
+        bRememberLogin = bRememberMe;
         GetSagas()->HandleLoggedIn(PlayerId);
-
-        URedwoodSaveGame *SaveGame =
-          Cast<URedwoodSaveGame>(UGameplayStatics::CreateSaveGameObject(
-            URedwoodSaveGame::StaticClass()
-          ));
-
-        if (bRememberMe) {
-          SaveGame->Username = Username;
-          SaveGame->AuthToken = AuthToken;
-        }
-
-        UGameplayStatics::SaveGameToSlot(SaveGame, TEXT("RedwoodSaveGame"), 0);
-      } else if (Error == "Must verify account") {
+        SaveLogin(
+          bRememberMe ? Username : FString(), bRememberMe ? AuthToken : FString()
+        );
+        EndLogin(OnUpdate, ERedwoodAuthUpdateType::Success, FString());
+      } else if (Answer.Error == TEXT("Must verify account")) {
         OnAccountVerified = OnUpdate;
-        Update.Type = ERedwoodAuthUpdateType::MustVerifyAccount;
-        Update.Message = TEXT("");
+        EndLogin(
+          OnUpdate, ERedwoodAuthUpdateType::MustVerifyAccount, FString()
+        );
       } else {
-        Update.Type = ERedwoodAuthUpdateType::Error;
-        Update.Message = Error;
+        SaveLogin(TEXT(""), TEXT(""));
+        EndLogin(OnUpdate, ERedwoodAuthUpdateType::Error, Answer.Error);
+      }
+    }
+  );
+}
 
-        URedwoodSaveGame *SaveGame =
-          Cast<URedwoodSaveGame>(UGameplayStatics::CreateSaveGameObject(
-            URedwoodSaveGame::StaticClass()
-          ));
-        UGameplayStatics::SaveGameToSlot(SaveGame, TEXT("RedwoodSaveGame"), 0);
+void URedwoodClientInterface::FinishProviderLogin(
+  const TCHAR *Event,
+  const FString &State,
+  bool bRememberMe,
+  int32 LoginId,
+  FRedwoodAuthUpdateDelegate OnUpdate
+) {
+  TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
+  Payload->SetStringField(TEXT("state"), State);
+
+  FRedwoodRequest Request;
+  Request.Event = Event;
+  Request.Message = Payload;
+  // The player is in the browser; the backend gives up after some minutes.
+  Request.TimeoutSeconds = 0;
+
+  GetRequests().Send(
+    Director,
+    MoveTemp(Request),
+    [this, bRememberMe, LoginId, OnUpdate](const FRedwoodAnswer &Answer) {
+      if (!IsLatestLogin(LoginId, OnUpdate)) {
+        return;
+      }
+      if (!Answer.Error.IsEmpty()) {
+        EndLogin(OnUpdate, ERedwoodAuthUpdateType::Error, Answer.Error);
+        return;
       }
 
-      OnUpdate.ExecuteIfBound(Update);
+      bAuthenticated = true;
+      bRememberLogin = bRememberMe;
+      PlayerId = Answer.Object->GetStringField(TEXT("playerId"));
+      AuthToken = Answer.Object->GetStringField(TEXT("token"));
+      Nickname = Answer.Object->GetStringField(TEXT("nickname"));
+      GetSagas()->HandleLoggedIn(PlayerId);
+      SaveLogin(
+        bRememberMe ? Answer.Object->GetStringField(TEXT("username"))
+                    : FString(),
+        bRememberMe ? AuthToken : FString()
+      );
+      EndLogin(OnUpdate, ERedwoodAuthUpdateType::Success, FString());
     }
   );
 }
@@ -571,14 +760,18 @@ void URedwoodClientInterface::LoginWithDiscord(
 
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
 
-  Director->Emit(
+  const int32 LoginId = ++LastLogin;
+  TimerManager.ClearTimer(DirectorReauthenticationTimer);
+  SendRequest(
+    Director,
     TEXT("player:login:discord:initialize"),
     Payload,
-    [this, bRememberMe, OnUpdate](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-
-      if (Error.IsEmpty()) {
+    [this, bRememberMe, LoginId, OnUpdate](const FRedwoodAnswer &Answer) {
+      if (!IsLatestLogin(LoginId, OnUpdate)) {
+        return;
+      }
+      if (Answer.Error.IsEmpty()) {
+        const TSharedPtr<FJsonObject> &MessageObject = Answer.Object;
         FString ClientId = MessageObject->GetStringField(TEXT("clientId"));
         FString State = MessageObject->GetStringField(TEXT("state"));
         FString RedirectUri =
@@ -622,58 +815,15 @@ void URedwoodClientInterface::LoginWithDiscord(
         // open the browser
         FPlatformProcess::LaunchURL(*AuthorizationUrl, nullptr, nullptr);
 
-        TSharedPtr<FJsonObject> FinalizePayload =
-          MakeShareable(new FJsonObject);
-        FinalizePayload->SetStringField(TEXT("state"), State);
-
-        Director->Emit(
+        FinishProviderLogin(
           TEXT("player:login:discord:finalize"),
-          FinalizePayload,
-          [this, bRememberMe, OnUpdate](auto FinalResponse) {
-            TSharedPtr<FJsonObject> FinalMessageObject =
-              FinalResponse[0]->AsObject();
-            FString FinalError =
-              FinalMessageObject->GetStringField(TEXT("error"));
-
-            FRedwoodAuthUpdate Update;
-
-            if (FinalError.IsEmpty()) {
-              Update.Type = ERedwoodAuthUpdateType::Success;
-              Update.Message = TEXT("");
-
-              bAuthenticated = true;
-              PlayerId = FinalMessageObject->GetStringField(TEXT("playerId"));
-              AuthToken = FinalMessageObject->GetStringField(TEXT("token"));
-              Nickname = FinalMessageObject->GetStringField(TEXT("nickname"));
-              GetSagas()->HandleLoggedIn(PlayerId);
-
-              URedwoodSaveGame *SaveGame =
-                Cast<URedwoodSaveGame>(UGameplayStatics::CreateSaveGameObject(
-                  URedwoodSaveGame::StaticClass()
-                ));
-
-              if (bRememberMe) {
-                SaveGame->Username =
-                  FinalMessageObject->GetStringField(TEXT("username"));
-                SaveGame->AuthToken = AuthToken;
-              }
-
-              UGameplayStatics::SaveGameToSlot(
-                SaveGame, TEXT("RedwoodSaveGame"), 0
-              );
-            } else {
-              Update.Type = ERedwoodAuthUpdateType::Error;
-              Update.Message = FinalError;
-            }
-
-            OnUpdate.ExecuteIfBound(Update);
-          }
+          State,
+          bRememberMe,
+          LoginId,
+          OnUpdate
         );
       } else {
-        FRedwoodAuthUpdate Update;
-        Update.Type = ERedwoodAuthUpdateType::Error;
-        Update.Message = Error;
-        OnUpdate.ExecuteIfBound(Update);
+        EndLogin(OnUpdate, ERedwoodAuthUpdateType::Error, Answer.Error);
       }
     }
   );
@@ -692,14 +842,18 @@ void URedwoodClientInterface::LoginWithTwitch(
 
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
 
-  Director->Emit(
+  const int32 LoginId = ++LastLogin;
+  TimerManager.ClearTimer(DirectorReauthenticationTimer);
+  SendRequest(
+    Director,
     TEXT("player:login:twitch:initialize"),
     Payload,
-    [this, bRememberMe, OnUpdate](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-
-      if (Error.IsEmpty()) {
+    [this, bRememberMe, LoginId, OnUpdate](const FRedwoodAnswer &Answer) {
+      if (!IsLatestLogin(LoginId, OnUpdate)) {
+        return;
+      }
+      if (Answer.Error.IsEmpty()) {
+        const TSharedPtr<FJsonObject> &MessageObject = Answer.Object;
         FString ClientId = MessageObject->GetStringField(TEXT("clientId"));
         FString State = MessageObject->GetStringField(TEXT("state"));
         FString RedirectUri =
@@ -743,58 +897,15 @@ void URedwoodClientInterface::LoginWithTwitch(
         // open the browser
         FPlatformProcess::LaunchURL(*AuthorizationUrl, nullptr, nullptr);
 
-        TSharedPtr<FJsonObject> FinalizePayload =
-          MakeShareable(new FJsonObject);
-        FinalizePayload->SetStringField(TEXT("state"), State);
-
-        Director->Emit(
+        FinishProviderLogin(
           TEXT("player:login:twitch:finalize"),
-          FinalizePayload,
-          [this, bRememberMe, OnUpdate](auto FinalResponse) {
-            TSharedPtr<FJsonObject> FinalMessageObject =
-              FinalResponse[0]->AsObject();
-            FString FinalError =
-              FinalMessageObject->GetStringField(TEXT("error"));
-
-            FRedwoodAuthUpdate Update;
-
-            if (FinalError.IsEmpty()) {
-              Update.Type = ERedwoodAuthUpdateType::Success;
-              Update.Message = TEXT("");
-
-              bAuthenticated = true;
-              PlayerId = FinalMessageObject->GetStringField(TEXT("playerId"));
-              AuthToken = FinalMessageObject->GetStringField(TEXT("token"));
-              Nickname = FinalMessageObject->GetStringField(TEXT("nickname"));
-              GetSagas()->HandleLoggedIn(PlayerId);
-
-              URedwoodSaveGame *SaveGame =
-                Cast<URedwoodSaveGame>(UGameplayStatics::CreateSaveGameObject(
-                  URedwoodSaveGame::StaticClass()
-                ));
-
-              if (bRememberMe) {
-                SaveGame->Username =
-                  FinalMessageObject->GetStringField(TEXT("username"));
-                SaveGame->AuthToken = AuthToken;
-              }
-
-              UGameplayStatics::SaveGameToSlot(
-                SaveGame, TEXT("RedwoodSaveGame"), 0
-              );
-            } else {
-              Update.Type = ERedwoodAuthUpdateType::Error;
-              Update.Message = FinalError;
-            }
-
-            OnUpdate.ExecuteIfBound(Update);
-          }
+          State,
+          bRememberMe,
+          LoginId,
+          OnUpdate
         );
       } else {
-        FRedwoodAuthUpdate Update;
-        Update.Type = ERedwoodAuthUpdateType::Error;
-        Update.Message = Error;
-        OnUpdate.ExecuteIfBound(Update);
+        EndLogin(OnUpdate, ERedwoodAuthUpdateType::Error, Answer.Error);
       }
     }
   );
@@ -2260,33 +2371,42 @@ void URedwoodClientInterface::InitiateRealmHandshake(
   CurrentRealm = FRedwoodRealm();
   bRealmAuthenticated = false;
   bSelectingCharacter = false;
-  GetRequests().ConnectionLost(Realm);
+  TimerManager.ClearTimer(ReauthenticationAttemptTimer);
+  const FRedwoodSocketConnectedDelegate Previous = OnFirstRealmHandshake;
+  OnFirstRealmHandshake = OnRealmConnected;
+  const int32 Handshake = ++LastRealmHandshake;
+  // Otherwise its events would still arrive
+  CloseConnection(Realm);
 
-  TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
-  Payload->SetStringField(TEXT("playerId"), PlayerId);
-  Payload->SetStringField(TEXT("realmId"), InRealm.Id);
+  if (Previous.IsBound()) {
+    FRedwoodSocketConnected Output;
+    Output.Error = TEXT("Another realm connection was started.");
+    Previous.ExecuteIfBound(Output);
+    if (Handshake != LastRealmHandshake) {
+      return;
+    }
+  }
 
-  Director->Emit(
-    TEXT("realm:auth:player:connect:client-to-director"),
-    Payload,
-    [this, InRealm, OnRealmConnected](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-      FString Token = MessageObject->GetStringField(TEXT("token"));
-
-      if (!Error.IsEmpty()) {
-        FRedwoodSocketConnected Output;
-        Output.Error = Error;
-        OnRealmConnected.ExecuteIfBound(Output);
+  RequestRealmToken(
+    InRealm.Id,
+    [this, InRealm, Handshake](const FRedwoodAnswer &Answer) {
+      if (Handshake != LastRealmHandshake) {
         return;
       }
+      if (!Answer.Error.IsEmpty()) {
+        EndRealmHandshake(Answer.Error);
+        return;
+      }
+      const FString Token = Answer.Object->GetStringField(TEXT("token"));
 
       CurrentRealmId = InRealm.Id;
       CurrentRealm = InRealm;
       Realm = ISocketIOClientModule::Get().NewValidNativePointer(
         false, GetDefault<URedwoodSettings>()->bVerifyTLSCertificate
       );
+      BindRealmEvents();
       bSentRealmConnected = false;
+      bRealmDisconnected = true;
 
       Realm->OnReconnectionCallback = [InRealm, this](
                                         unsigned ReconnectionAttempt,
@@ -2312,14 +2432,11 @@ void URedwoodClientInterface::InitiateRealmHandshake(
             ),
             *InRealm.Uri
           );
-          bRealmAuthenticated = false;
-          bSelectingCharacter = false;
-          GetRequests().ConnectionLost(Realm);
-          OnRealmConnectionLost.Broadcast();
+          HandleRealmLost();
         }
       };
 
-      Realm->OnConnectedCallback = [this, Token, OnRealmConnected, InRealm](
+      Realm->OnConnectedCallback = [this, Token, InRealm](
                                      const FString &InSocketId,
                                      const FString &InSessionId
                                    ) {
@@ -2330,7 +2447,8 @@ void URedwoodClientInterface::InitiateRealmHandshake(
             LogRedwood, Log, TEXT("Connected to Realm at %s"), *InRealm.Uri
           );
           bSentRealmConnected = true;
-          FinalizeRealmHandshake(Token, OnRealmConnected);
+          RealmReauthenticationAttempts = 0;
+          FinalizeRealmHandshake(Token);
         } else {
           UE_LOG(
             LogRedwood,
@@ -2340,6 +2458,7 @@ void URedwoodClientInterface::InitiateRealmHandshake(
             ),
             *InRealm.Uri
           );
+          RealmReauthenticationAttempts = 0;
           BeginRealmReauthentication();
         }
       };
@@ -2350,7 +2469,71 @@ void URedwoodClientInterface::InitiateRealmHandshake(
   );
 }
 
+void URedwoodClientInterface::RequestRealmToken(
+  const FString &RealmId, FRedwoodPendingRequests::FCallback Callback
+) {
+  TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
+  Payload->SetStringField(TEXT("playerId"), PlayerId);
+  Payload->SetStringField(TEXT("realmId"), RealmId);
+  SendRequest(
+    Director,
+    TEXT("realm:auth:player:connect:client-to-director"),
+    Payload,
+    MoveTemp(Callback)
+  );
+}
+
+void URedwoodClientInterface::EndRealmHandshake(const FString &Error) {
+  const FRedwoodSocketConnectedDelegate OnRealmConnected =
+    MoveTemp(OnFirstRealmHandshake);
+  OnFirstRealmHandshake.Unbind();
+  FRedwoodSocketConnected Output;
+  Output.Error = Error;
+  OnRealmConnected.ExecuteIfBound(Output);
+}
+
+void URedwoodClientInterface::HandleRealmRefused(const FString &Error) {
+  UE_LOG(
+    LogRedwood,
+    Error,
+    TEXT("Could not authenticate connection with Realm: %s"),
+    *Error
+  );
+  if (OnFirstRealmHandshake.IsBound()) {
+    EndRealmHandshake(Error);
+  } else {
+    OnRealmAuthFailed.Broadcast(Error);
+  }
+}
+
+void URedwoodClientInterface::RetryRealmReauthentication() {
+  if (!IsRealmConnected()) {
+    // The next reconnect starts it again.
+    return;
+  }
+  const float Seconds = GetRetrySeconds(RealmReauthenticationAttempts++);
+  UE_LOG(
+    LogRedwood,
+    Warning,
+    TEXT("No answer while authenticating with Realm, trying again in %.0f seconds"
+    ),
+    Seconds
+  );
+  TimerManager.SetTimer(
+    ReauthenticationAttemptTimer,
+    this,
+    &URedwoodClientInterface::BeginRealmReauthentication,
+    Seconds,
+    false
+  );
+}
+
 void URedwoodClientInterface::BeginRealmReauthentication() {
+  TimerManager.ClearTimer(ReauthenticationAttemptTimer);
+  if (!IsRealmConnected() || bRealmAuthenticated) {
+    // The next reconnect starts it again, or it is done.
+    return;
+  }
   if (!Director.IsValid() || !Director->bIsConnected || !IsLoggedIn()) {
     TimerManager.SetTimer(
       ReauthenticationAttemptTimer,
@@ -2362,86 +2545,72 @@ void URedwoodClientInterface::BeginRealmReauthentication() {
     return;
   }
 
-  TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
-  Payload->SetStringField(TEXT("playerId"), PlayerId);
-  Payload->SetStringField(TEXT("realmId"), CurrentRealmId);
-
-  Director->Emit(
-    TEXT("realm:auth:player:connect:client-to-director"),
-    Payload,
-    [this](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-      FString Error = MessageObject->GetStringField(TEXT("error"));
-      FString Token = MessageObject->GetStringField(TEXT("token"));
-
-      if (!Error.IsEmpty()) {
-        UE_LOG(
-          LogRedwood,
-          Error,
-          TEXT("Could not reauthenticate connection with Realm: %s"),
-          *Error
-        );
-        OnRealmAuthFailed.Broadcast(Error);
+  // Its answer doesn't count if the realm reconnects meanwhile, because that
+  // starts over.
+  const FRedwoodConnectionId Connection{
+    Realm.Get(), Realm->ConnectionNumber.load()
+  };
+  RequestRealmToken(
+    CurrentRealmId,
+    [this, Connection](const FRedwoodAnswer &Answer) {
+      if (!Realm.IsValid() || Realm.Get() != Connection.Socket ||
+          Realm->ConnectionNumber.load() != Connection.Number) {
         return;
       }
-
-      FinalizeRealmHandshake(
-        Token,
-        FRedwoodSocketConnectedDelegate::CreateLambda(
-          [this](const FRedwoodSocketConnected &Output) {
-            if (Output.Error.IsEmpty()) {
-              UE_LOG(
-                LogRedwood,
-                Log,
-                TEXT(
-                  "Reauthenticated connection with Realm, calling connection reestablished."
-                )
-              );
-              if (SelectedCharacterId.IsEmpty()) {
-                OnRealmConnectionReestablished.Broadcast();
-              } else {
-                // The realm forgot it with the old connection
-                SelectCharacterOnRealm([this]() {
-                  OnRealmConnectionReestablished.Broadcast();
-                });
-              }
-            } else {
-              UE_LOG(
-                LogRedwood,
-                Error,
-                TEXT("Could not reauthenticate connection with Realm: %s"),
-                *Output.Error
-              );
-              OnRealmAuthFailed.Broadcast(Output.Error);
-            }
-          }
-        )
-      );
+      if (!Answer.Object.IsValid()) {
+        RetryRealmReauthentication();
+      } else if (!Answer.Error.IsEmpty()) {
+        HandleRealmRefused(Answer.Error);
+      } else {
+        FinalizeRealmHandshake(Answer.Object->GetStringField(TEXT("token")));
+      }
     }
   );
 }
 
-void URedwoodClientInterface::FinalizeRealmHandshake(
-  FString Token, FRedwoodSocketConnectedDelegate OnRealmConnected
-) {
-  BindRealmEvents();
-
+void URedwoodClientInterface::FinalizeRealmHandshake(const FString &Token) {
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetStringField(TEXT("token"), Token);
 
-  Realm->Emit(
+  const int32 Handshake = LastRealmHandshake;
+  SendRequest(
+    Realm,
     TEXT("realm:auth:player:connect:client-to-realm"),
     Payload,
-    [this, OnRealmConnected](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-      FString Error = MessageObject->GetStringField(TEXT("error"));
+    [this, Handshake](const FRedwoodAnswer &Answer) {
+      if (Handshake != LastRealmHandshake) {
+        return;
+      }
+      if (!Answer.Object.IsValid()) {
+        RetryRealmReauthentication();
+        return;
+      }
+      if (!Answer.Error.IsEmpty()) {
+        HandleRealmRefused(Answer.Error);
+        return;
+      }
 
-      bRealmAuthenticated = Error.IsEmpty();
-
-      FRedwoodSocketConnected Output;
-      Output.Error = Error;
-      OnRealmConnected.ExecuteIfBound(Output);
+      bRealmAuthenticated = true;
+      if (OnFirstRealmHandshake.IsBound()) {
+        EndRealmHandshake(FString());
+        return;
+      }
+      UE_LOG(
+        LogRedwood,
+        Log,
+        TEXT(
+          "Reauthenticated connection with Realm, calling connection reestablished."
+        )
+      );
+      if (SelectedCharacterId.IsEmpty()) {
+        OnRealmConnectionReestablished.Broadcast();
+      } else {
+        // The realm forgot it with the old connection
+        SelectCharacterOnRealm([this]() {
+          OnRealmConnectionReestablished.Broadcast();
+        });
+      }
     }
   );
 }
@@ -2835,17 +3004,25 @@ void URedwoodClientInterface::SelectCharacterOnRealm(
   Payload->SetStringField(TEXT("playerId"), PlayerId);
   Payload->SetStringField(TEXT("characterId"), SelectedCharacterId);
 
-  Realm->Emit(
+  SendRequest(
+    Realm,
     TEXT("realm:characters:select"),
     Payload,
-    [this, Selection, OnSelected](auto Response) {
-      FString Error = Response[0]->AsObject()->GetStringField(TEXT("error"));
-      if (!Error.IsEmpty()) {
+    [this, Selection, OnSelected](const FRedwoodAnswer &Answer) {
+      if (!Answer.Object.IsValid()) {
+        // Without a connection, the next login to the realm selects it again.
+        if (Selection == LastCharacterSelection && IsRealmAuthenticated() &&
+            Answer.Error == RedwoodRequestErrors::NoAnswer) {
+          SelectCharacterOnRealm(OnSelected);
+        }
+        return;
+      }
+      if (!Answer.Error.IsEmpty()) {
         UE_LOG(
           LogRedwood,
           Error,
           TEXT("The realm refused the selected character: %s"),
-          *Error
+          *Answer.Error
         );
       }
 
