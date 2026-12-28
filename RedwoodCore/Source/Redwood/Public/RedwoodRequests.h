@@ -55,6 +55,12 @@ public:
   // Forgets every request without telling anyone.
   void Stop();
 
+  // How long the SDK waits before it repeats its own work: 2 seconds, 4, 8, and
+  // then 15.
+  static float GetRetrySeconds(int32 Attempt) {
+    return FMath::Min(2.f * (1 << FMath::Clamp(Attempt, 0, 3)), 15.f);
+  }
+
 private:
   struct FHeldRequest {
     uint64 Id;

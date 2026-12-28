@@ -99,6 +99,13 @@ public:
   UPROPERTY(config, EditAnywhere, BlueprintReadWrite, Category = "General")
   float RequestTimeout = 15.f;
 
+  /**
+   * How long a game server waits for the sidecar's answer (seconds). The sidecar
+   * gives a save 25 seconds.
+   */
+  UPROPERTY(config, EditAnywhere, BlueprintReadWrite, Category = "General")
+  float ServerRequestTimeout = 30.f;
+
   /** The number of times to ping a server (using the minimum response) */
   UPROPERTY(config, EditAnywhere, BlueprintReadWrite, Category = "General")
   int PingAttempts = 3;

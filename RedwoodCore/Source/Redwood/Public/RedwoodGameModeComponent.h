@@ -5,7 +5,7 @@
 #include "Components/ActorComponent.h"
 #include "CoreMinimal.h"
 
-#include "SocketIONative.h"
+#include <functional>
 
 #include "RedwoodGameModeComponent.generated.h"
 
@@ -102,8 +102,6 @@ private:
 
   float DatabasePersistenceInterval;
   float PostBeginPlayDelay;
-
-  TSharedPtr<FSocketIONative> Sidecar;
 
   FTimerHandle FlushPersistentDataTimerHandle;
   FTimerHandle PostBeginPlayTimerHandle;

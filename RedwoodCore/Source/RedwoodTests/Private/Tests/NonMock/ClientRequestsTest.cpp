@@ -28,11 +28,10 @@ namespace {
     });
   }
 
-  // The backend accepts this and the player stays queued, because it can't find
-  // the server.
+  // The player stays queued, because nobody else wants this game mode.
   void JoinQueue(FFaultTest &T) {
-    T.Redwood->JoinQueue(
-      TEXT("nowhere"), TEXT("nowhere"), false, false, T.OnTicketing()
+    T.Redwood->JoinMatchmaking(
+      TEXT("nobody"), {TEXT("nowhere")}, T.OnTicketing()
     );
   }
 
@@ -239,7 +238,7 @@ bool FQueueJoinLostTest::RunTest(const FString &) {
     TEXT("hear that the queue is over"),
     FString(TEXT("over: ")) + Lost,
     [](FFaultTest &T) {
-      T.Fault(TEXT("realm:ticketing:join:queue"), TEXT("drop"));
+      T.Fault(TEXT("realm:ticketing:join:matchmaking"), TEXT("drop"));
       JoinQueue(T);
     }
   );
@@ -260,7 +259,7 @@ bool FQueueJoinSilentTest::RunTest(const FString &) {
     TEXT("hear that joining failed"),
     NoAnswer,
     [](FFaultTest &T) {
-      T.Fault(TEXT("realm:ticketing:join:queue"), TEXT("swallow"));
+      T.Fault(TEXT("realm:ticketing:join:matchmaking"), TEXT("swallow"));
       JoinQueue(T);
     }
   );
@@ -353,7 +352,9 @@ bool FQueueNoRealmTest::RunTest(const FString &) {
     TEXT("Not connected to Realm."),
     [](FFaultTest &T) {
       T.Redwood->SetSelectedCharacter(TEXT("somebody"));
-      JoinQueue(T);
+      T.Redwood->JoinQueue(
+        TEXT("server"), TEXT("zone"), false, false, T.OnTicketing()
+      );
     }
   );
   End(Test);

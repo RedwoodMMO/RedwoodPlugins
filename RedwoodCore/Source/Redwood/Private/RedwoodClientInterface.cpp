@@ -43,11 +43,6 @@ static FString GetDirectorOriginAsHttp() {
   return Uri;
 }
 
-// How long to wait before trying to log in again when nobody answered.
-static float GetRetrySeconds(int32 Attempt) {
-  return FMath::Min(2.f * (1 << FMath::Clamp(Attempt, 0, 3)), 15.f);
-}
-
 static void EndLogin(
   const FRedwoodAuthUpdateDelegate &OnUpdate,
   ERedwoodAuthUpdateType Type,
@@ -490,7 +485,8 @@ void URedwoodClientInterface::BeginDirectorReauthentication() {
       if (bCanceled || !IsDirectorConnected()) {
         return;
       }
-      const float Seconds = GetRetrySeconds(DirectorReauthenticationAttempts++);
+      const float Seconds =
+        FRedwoodRequests::GetRetrySeconds(DirectorReauthenticationAttempts++);
       UE_LOG(
         LogRedwood,
         Warning,
@@ -2063,7 +2059,8 @@ void URedwoodClientInterface::RetryRealmReauthentication() {
     // The next reconnect starts it again.
     return;
   }
-  const float Seconds = GetRetrySeconds(RealmReauthenticationAttempts++);
+  const float Seconds =
+    FRedwoodRequests::GetRetrySeconds(RealmReauthenticationAttempts++);
   UE_LOG(
     LogRedwood,
     Warning,

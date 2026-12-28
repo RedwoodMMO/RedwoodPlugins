@@ -208,6 +208,9 @@ void URedwoodServerGameSubsystem::Deinitialize() {
     );
   }
 
+  GetGameInstance()->GetTimerManager().ClearTimer(DeparturesTimer);
+  GetGameInstance()->GetTimerManager().ClearTimer(InitialDataTimer);
+
   if (Requests.IsValid()) {
     Requests->Stop();
   }
@@ -235,6 +238,86 @@ URedwoodServerPlugins *URedwoodServerGameSubsystem::GetPlugins() {
     Plugins->Initialize(this);
   }
   return Plugins;
+}
+
+bool URedwoodServerGameSubsystem::IsSidecarConnected() const {
+  return Sidecar.IsValid() && Sidecar->bIsConnected;
+}
+
+void URedwoodServerGameSubsystem::SendToSidecar(
+  const FString &Event,
+  const TSharedPtr<FJsonObject> &Payload,
+  FRedwoodPendingRequests::FCallback Callback
+) {
+  if (!IsSidecarConnected()) {
+    Callback(FRedwoodAnswer::Failure(
+      ERedwoodAnswerStatus::NotSent, TEXT("Sidecar is not connected")
+    ));
+    return;
+  }
+  FRedwoodRequest Request;
+  Request.Event = Event;
+  Request.Message = Payload;
+  Request.TimeoutSeconds = GetDefault<URedwoodSettings>()->ServerRequestTimeout;
+  GetRequests().Send(Sidecar, MoveTemp(Request), MoveTemp(Callback));
+}
+
+void URedwoodServerGameSubsystem::KickPlayer(
+  APlayerController *PlayerController, const FString &Reason
+) {
+  UWorld *World =
+    IsValid(PlayerController) ? PlayerController->GetWorld() : nullptr;
+  AGameModeBase *GameMode = IsValid(World) ? World->GetAuthGameMode() : nullptr;
+  if (IsValid(GameMode) && IsValid(GameMode->GameSession)) {
+    GameMode->GameSession->KickPlayer(
+      PlayerController, FText::FromString(Reason)
+    );
+  }
+}
+
+void URedwoodServerGameSubsystem::HandleSidecarReconnected() {
+  UE_LOG(LogRedwood, Log, TEXT("Reestablished connection to the sidecar"));
+
+  // First, in case one of these players is about to join again
+  SendDepartures();
+
+  if (GetGameInstance()->GetTimerManager().IsTimerActive(InitialDataTimer)) {
+    RequestInitialData();
+  }
+
+  UWorld *World = GetWorld();
+  AGameStateBase *GameState = IsValid(World) ? World->GetGameState() : nullptr;
+  if (!IsValid(GameState)) {
+    return;
+  }
+
+  // Ops that were claimed or announced while there was no connection
+  const TArray<TObjectPtr<APlayerState>> PlayerStates = GameState->PlayerArray;
+  for (APlayerState *PlayerState : PlayerStates) {
+    ClaimCharacterOps(PlayerState);
+  }
+
+  // Zone saves aren't answered, so the last one may be lost. Only what this
+  // server alone changes: its copy of the rest may be old.
+  if (bInitialDataLoaded) {
+    SendNewSyncForPersistentItemsToSidecar();
+
+    TArray<URedwoodSyncComponent *> Components;
+    GameState->GetComponents<URedwoodSyncComponent>(Components);
+    Components.RemoveAll([](const URedwoodSyncComponent *Component) {
+      return Component->RedwoodId != TEXT("zone");
+    });
+    for (const auto &Pair : SyncItemComponentsById) {
+      URedwoodSyncComponent *Component = Pair.Value.Get();
+      if (Component && Component->ZoneName == ZoneName &&
+          Component->RedwoodId != TEXT("proxy")) {
+        Components.AddUnique(Component);
+      }
+    }
+    for (URedwoodSyncComponent *Component : Components) {
+      Component->MarkAllDirty();
+    }
+  }
 }
 
 void URedwoodServerGameSubsystem::InitializeSidecar() {
@@ -592,9 +675,29 @@ void URedwoodServerGameSubsystem::InitializeSidecar() {
     }
   );
 
+  Sidecar->OnReconnectionCallback = [this](unsigned, unsigned) {
+    if (bSidecarWasConnected && !bSidecarLost) {
+      bSidecarLost = true;
+      UE_LOG(
+        LogRedwood,
+        Error,
+        TEXT(
+          "Lost connection to the sidecar; will continue to try to reestablish it"
+        )
+      );
+      GetRequests().ConnectionLost(Sidecar);
+    }
+  };
+
   Sidecar->OnConnectedCallback =
     [this](const FString &InSocketId, const FString &InSessionId) {
       if (Sidecar.IsValid()) {
+        bSidecarLost = false;
+        if (bSidecarWasConnected) {
+          HandleSidecarReconnected();
+        }
+        bSidecarWasConnected = true;
+
         GetGameInstance()->GetTimerManager().SetTimer(
           TimerHandle_UpdateSidecarLoading,
           this,
@@ -625,7 +728,7 @@ void URedwoodServerGameSubsystem::InitializeSidecar() {
 }
 
 void URedwoodServerGameSubsystem::SendUpdateToSidecar() {
-  if (Sidecar.IsValid()) {
+  if (IsSidecarConnected()) {
     TSharedPtr<FJsonObject> JsonObject = MakeShareable(new FJsonObject);
 
     UWorld *World = GetWorld();
@@ -670,9 +773,10 @@ void URedwoodServerGameSubsystem::SendUpdateToSidecar() {
         JsonObject->SetStringField(TEXT("state"), TEXT("LoadingMap"));
       }
 
-      JsonObject->SetNumberField(TEXT("numPlayers"), GameMode->GetNumPlayers());
+      JsonObject->SetNumberField(
+        TEXT("numPlayers"), IsValid(GameMode) ? GameMode->GetNumPlayers() : 0
+      );
     } else {
-      bool bStarted = World->GetRealTimeSeconds() > 0;
       JsonObject->SetStringField(TEXT("state"), TEXT("LoadingMap"));
 
       JsonObject->SetNumberField(TEXT("numPlayers"), 0);
@@ -821,15 +925,6 @@ void URedwoodServerGameSubsystem::TravelPlayerToZoneTransform(
 
   Payload->SetObjectField(TEXT("transform"), Transform);
 
-  if (Sidecar == nullptr || !Sidecar.IsValid() || !Sidecar->bIsConnected) {
-    UE_LOG(
-      LogRedwood,
-      Error,
-      TEXT("Sidecar is not connected; cannot travel player to new zone")
-    );
-    return;
-  }
-
   UE_LOG(
     LogRedwood,
     Log,
@@ -838,35 +933,32 @@ void URedwoodServerGameSubsystem::TravelPlayerToZoneTransform(
     *InZoneName
   );
 
+  SendTransfer(PlayerController, Payload);
+}
+
+void URedwoodServerGameSubsystem::SendTransfer(
+  APlayerController *PlayerController, const TSharedPtr<FJsonObject> &Payload
+) {
   // Save everything before asking for the transfer: once the destination
   // server holds the character, saves from this server are refused, so the
   // save at logout would be too late. The sidecar relays the transfer only
   // after this save is answered.
-  {
-    TArray<APlayerState *> TransferFlushArray;
-    TransferFlushArray.Add(PlayerController->PlayerState);
-    FlushPlayerCharacterData(TransferFlushArray, true);
-  }
+  FlushPlayerCharacterData({PlayerController->PlayerState}, true);
 
-  Sidecar->Emit(
+  TWeakObjectPtr<APlayerController> WeakPlayerController(PlayerController);
+  SendToSidecar(
     TEXT("realm:servers:transfer-zone:game-server-to-sidecar"),
     Payload,
-    [this, PlayerId, CharacterId, PlayerController](auto Response) {
-      TSharedPtr<FJsonObject> MessageStruct = Response[0]->AsObject();
-      FString Error = MessageStruct->GetStringField(TEXT("error"));
-
-      if (!Error.IsEmpty()) {
-        // kick the player
+    [WeakPlayerController](const FRedwoodAnswer &Answer) {
+      if (!Answer.Error.IsEmpty()) {
         UE_LOG(
           LogRedwood,
           Error,
           TEXT("Failed to transfer player to new zone, kicking them now: %s"),
-          *Error
+          *Answer.Error
         );
-        GetGameInstance()
-          ->GetWorld()
-          ->GetAuthGameMode()
-          ->GameSession->KickPlayer(PlayerController, FText::FromString(Error));
+        // They rejoin where the backend has them.
+        KickPlayer(WeakPlayerController.Get(), Answer.Error);
       }
     }
   );
@@ -940,15 +1032,6 @@ void URedwoodServerGameSubsystem::TravelPlayerToZoneSpawnName(
   Payload->SetStringField(TEXT("spawnName"), InSpawnName);
   Payload->SetField(TEXT("transform"), NullValue);
 
-  if (Sidecar == nullptr || !Sidecar.IsValid() || !Sidecar->bIsConnected) {
-    UE_LOG(
-      LogRedwood,
-      Error,
-      TEXT("Sidecar is not connected; cannot travel player to new zone")
-    );
-    return;
-  }
-
   UE_LOG(
     LogRedwood,
     Log,
@@ -957,47 +1040,12 @@ void URedwoodServerGameSubsystem::TravelPlayerToZoneSpawnName(
     *InZoneName
   );
 
-  // Save everything before asking for the transfer: once the destination
-  // server holds the character, saves from this server are refused, so the
-  // save at logout would be too late. The sidecar relays the transfer only
-  // after this save is answered.
-  {
-    TArray<APlayerState *> TransferFlushArray;
-    TransferFlushArray.Add(PlayerController->PlayerState);
-    FlushPlayerCharacterData(TransferFlushArray, true);
-  }
-
-  Sidecar->Emit(
-    TEXT("realm:servers:transfer-zone:game-server-to-sidecar"),
-    Payload,
-    [this, PlayerId, CharacterId, PlayerController](auto Response) {
-      TSharedPtr<FJsonObject> MessageStruct = Response[0]->AsObject();
-      FString Error = MessageStruct->GetStringField(TEXT("error"));
-
-      if (!Error.IsEmpty()) {
-        // kick the player
-        UE_LOG(
-          LogRedwood,
-          Error,
-          TEXT("Failed to transfer player to new zone, kicking them now: %s"),
-          *Error
-        );
-        GetGameInstance()
-          ->GetWorld()
-          ->GetAuthGameMode()
-          ->GameSession->KickPlayer(PlayerController, FText::FromString(Error));
-      }
-    }
-  );
+  SendTransfer(PlayerController, Payload);
 }
 
 void URedwoodServerGameSubsystem::FlushSync() {
-  if (Sidecar == nullptr || !Sidecar.IsValid() || !Sidecar->bIsConnected) {
-    UE_LOG(
-      LogRedwood,
-      Error,
-      TEXT("Sidecar is not connected; cannot flush sync data")
-    );
+  if (!IsSidecarConnected()) {
+    // What changed stays marked until there is a connection.
     return;
   }
 
@@ -1144,6 +1192,11 @@ void URedwoodServerGameSubsystem::FlushPlayerCharacterData(
 
   bool bUseBackend = URedwoodCommonGameSubsystem::ShouldUseBackend(World);
 
+  if (bUseBackend && !IsSidecarConnected()) {
+    // What changed stays marked until there is a connection.
+    return;
+  }
+
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   TSharedPtr<FJsonValue> NullValue = MakeShareable(new FJsonValueNull());
 
@@ -1164,8 +1217,16 @@ void URedwoodServerGameSubsystem::FlushPlayerCharacterData(
   // the backend accepted the save.
   TMap<FString, TArray<FString>> SentOpIds;
   for (TObjectPtr<APlayerState> PlayerState : PlayerArray) {
+    URedwoodPlayerStateComponent *StateComponent = IsValid(PlayerState)
+      ? PlayerState->FindComponentByClass<URedwoodPlayerStateComponent>()
+      : nullptr;
+    const bool bEverything =
+      IsValid(StateComponent) && StateComponent->bSaveEverything;
     TSharedPtr<FJsonObject> CharacterObject =
-      CreatePlayerCharacterDataObject(PlayerState, bForce);
+      CreatePlayerCharacterDataObject(PlayerState, bForce || bEverything);
+    if (bEverything) {
+      StateComponent->bSaveEverything = false;
+    }
 
     if (CharacterObject.IsValid()) {
       TSharedPtr<FJsonValueObject> Value =
@@ -1199,17 +1260,12 @@ void URedwoodServerGameSubsystem::FlushPlayerCharacterData(
   Payload->SetStringField(TEXT("id"), TEXT("game-server"));
 
   if (bUseBackend && CharactersArray.Num() > 0) {
-    Sidecar->Emit(
+    SendToSidecar(
       TEXT("realm:characters:set:server"),
       Payload,
-      [SentPlayerStates, SentEpochs, SentOpIds](auto Response) {
-        TSharedPtr<FJsonObject> MessageStruct =
-          Response.Num() > 0 && Response[0].IsValid()
-          ? Response[0]->AsObject()
-          : nullptr;
-        FString Error = MessageStruct.IsValid()
-          ? MessageStruct->GetStringField(TEXT("error"))
-          : TEXT("Empty response");
+      [SentPlayerStates, SentEpochs, SentOpIds](const FRedwoodAnswer &Answer) {
+        const TSharedPtr<FJsonObject> &MessageStruct = Answer.Object;
+        const FString &Error = Answer.Error;
 
         if (!Error.IsEmpty()) {
           // The whole save failed (for example the sidecar's relay timed
@@ -1318,19 +1374,135 @@ void URedwoodServerGameSubsystem::KickLostCharacter(
     *PlayerStateComponent->RedwoodCharacter.Id
   );
 
-  APlayerController *PlayerController =
-    Cast<APlayerController>(PlayerState->GetOwningController());
-  UWorld *World = PlayerState->GetWorld();
-  AGameModeBase *GameMode = IsValid(World) ? World->GetAuthGameMode() : nullptr;
-  if (
-    IsValid(PlayerController) && IsValid(GameMode) &&
-    IsValid(GameMode->GameSession)
-  ) {
-    GameMode->GameSession->KickPlayer(
-      PlayerController,
-      FText::FromString(TEXT("Your character is no longer on this server"))
+  KickPlayer(
+    Cast<APlayerController>(PlayerState->GetOwningController()),
+    TEXT("Your character is no longer on this server")
+  );
+}
+
+void URedwoodServerGameSubsystem::HandlePlayerLeft(APlayerState *PlayerState) {
+  if (!URedwoodCommonGameSubsystem::ShouldUseBackend(GetWorld())) {
+    FlushPlayerCharacterData({PlayerState}, true);
+    return;
+  }
+
+  const URedwoodPlayerStateComponent *Component = IsValid(PlayerState)
+    ? PlayerState->FindComponentByClass<URedwoodPlayerStateComponent>()
+    : nullptr;
+  if (!IsValid(Component) || Component->RedwoodCharacter.Id.IsEmpty()) {
+    // They never got their character.
+    return;
+  }
+
+  FDeparture &Departure = Departures.Add(++LastDeparture);
+  Departure.Save = CreatePlayerCharacterDataObject(PlayerState, true);
+  Departure.Left = MakeShared<FJsonObject>();
+  Departure.Left->SetStringField(
+    TEXT("playerId"), Component->RedwoodCharacter.PlayerId
+  );
+  Departure.Left->SetStringField(
+    TEXT("characterId"), Component->RedwoodCharacter.Id
+  );
+  if (Component->RedwoodHolderEpoch > 0) {
+    Departure.Left->SetNumberField(
+      TEXT("holderEpoch"), Component->RedwoodHolderEpoch
     );
   }
+  SendDeparture(LastDeparture);
+}
+
+void URedwoodServerGameSubsystem::SendDepartures() {
+  TArray<int32> Ids;
+  Departures.GetKeys(Ids);
+  for (const int32 Id : Ids) {
+    SendDeparture(Id);
+  }
+}
+
+void URedwoodServerGameSubsystem::SendDeparture(int32 Id) {
+  FDeparture *Departure = Departures.Find(Id);
+  if (!Departure || Departure->bSent || !IsSidecarConnected()) {
+    // Without a connection, the reconnect sends it.
+    return;
+  }
+
+  const TSharedPtr<FJsonObject> Left = Departure->Left;
+  if (Departure->Save.IsValid()) {
+    Departure->bSent = true;
+    const TSharedPtr<FJsonObject> Payload = MakeShared<FJsonObject>();
+    Payload->SetStringField(TEXT("id"), TEXT("game-server"));
+    Payload->SetArrayField(
+      TEXT("characters"), {MakeShared<FJsonValueObject>(Departure->Save)}
+    );
+    SendToSidecar(
+      TEXT("realm:characters:set:server"),
+      Payload,
+      [this, Id](const FRedwoodAnswer &Answer) {
+        FDeparture *Sent = Departures.Find(Id);
+        if (!Sent) {
+          return;
+        }
+        const FString CharacterId =
+          Sent->Left->GetStringField(TEXT("characterId"));
+        if (Answer.Error.IsEmpty()) {
+          // Saved, or refused because another server has the character by now
+          const TArray<TSharedPtr<FJsonValue>> *Rejected = nullptr;
+          if (Answer.Object->TryGetArrayField(
+                TEXT("rejectedCharacterIds"), Rejected
+              ) &&
+              Rejected->Num() > 0) {
+            UE_LOG(
+              LogRedwood,
+              Error,
+              TEXT("Backend rejected the last save of character %s"),
+              *CharacterId
+            );
+          }
+          Departures.Remove(Id);
+          return;
+        }
+
+        Sent->bSent = false;
+        // An answer that stays the same for this long won't change.
+        constexpr int32 MaxAttempts = 40;
+        if (Answer.Status == ERedwoodAnswerStatus::Answered &&
+            ++Sent->Attempts >= MaxAttempts) {
+          UE_LOG(
+            LogRedwood,
+            Error,
+            TEXT("Giving up on the last save of character %s: %s"),
+            *CharacterId,
+            *Answer.Error
+          );
+          Departures.Remove(Id);
+          return;
+        }
+        UE_LOG(
+          LogRedwood,
+          Warning,
+          TEXT("The last save of character %s failed, trying again: %s"),
+          *CharacterId,
+          *Answer.Error
+        );
+        FTimerManager &TimerManager = GetGameInstance()->GetTimerManager();
+        if (!TimerManager.IsTimerActive(DeparturesTimer)) {
+          TimerManager.SetTimer(
+            DeparturesTimer,
+            this,
+            &URedwoodServerGameSubsystem::SendDepartures,
+            FRedwoodRequests::GetRetrySeconds(Sent->Attempts),
+            false
+          );
+        }
+      }
+    );
+  } else {
+    Departures.Remove(Id);
+  }
+
+  // After the save and on the same connection, because the backend releases the
+  // character on this and refuses saves after it.
+  Sidecar->Emit(TEXT("realm:servers:player-left:game-server-to-sidecar"), Left);
 }
 
 void URedwoodServerGameSubsystem::MarkCharacterSaveForRetry(
@@ -1353,6 +1525,15 @@ void URedwoodServerGameSubsystem::MarkCharacterSaveForRetry(
 
   for (URedwoodCharacterComponent *CharacterComponent : CharacterComponents) {
     CharacterComponent->MarkAllDirty();
+  }
+
+  if (URedwoodPlayerStateComponent *StateComponent =
+        PlayerState->FindComponentByClass<URedwoodPlayerStateComponent>()) {
+    // Also what the game's own persistence components had in it
+    StateComponent->bSaveEverything = true;
+    if (CharacterComponents.Num() == 0) {
+      StateComponent->MarkCharacterDataDirty();
+    }
   }
 }
 
@@ -1792,34 +1973,9 @@ void URedwoodServerGameSubsystem::InitialDataLoad(FRedwoodDelegate OnComplete) {
   InitialDataLoadCompleteDelegate = OnComplete;
 
   if (URedwoodCommonGameSubsystem::ShouldUseBackend(GetWorld())) {
-    if (Sidecar == nullptr || !Sidecar.IsValid() || !Sidecar->bIsConnected) {
-      UE_LOG(
-        LogRedwood,
-        Error,
-        TEXT("Sidecar is not connected; cannot load initial data")
-      );
-      return;
-    }
-
-    TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
-    Sidecar->Emit(
-      TEXT("realm:servers:session:persistence:initial-load"),
-      Payload,
-      [this](auto Response) {
-        TSharedPtr<FJsonObject> MessageStruct = Response[0]->AsObject();
-        FString Error = MessageStruct->GetStringField(TEXT("error"));
-
-        if (!Error.IsEmpty()) {
-          UE_LOG(
-            LogRedwood, Error, TEXT("Failed to load initial data: %s"), *Error
-          );
-        } else {
-          UE_LOG(LogRedwood, Log, TEXT("Loaded initial data"));
-          PostInitialDataLoad(MessageStruct);
-        }
-      }
-    );
-
+    InitialDataWorld = GetWorld();
+    InitialDataAttempts = 0;
+    RequestInitialData();
   } else {
     // load from disk
     FString SavePath =
@@ -1871,6 +2027,49 @@ void URedwoodServerGameSubsystem::InitialDataLoad(FRedwoodDelegate OnComplete) {
 
     PostInitialDataLoad(MapJsonObject);
   }
+}
+
+void URedwoodServerGameSubsystem::RequestInitialData() {
+  GetGameInstance()->GetTimerManager().ClearTimer(InitialDataTimer);
+  const TWeakObjectPtr<UWorld> ForWorld = InitialDataWorld;
+  if (!ForWorld.IsValid() || ForWorld.Get() != GetWorld()) {
+    // The game mode of the next map asks for itself.
+    return;
+  }
+
+  SendToSidecar(
+    TEXT("realm:servers:session:persistence:initial-load"),
+    MakeShared<FJsonObject>(),
+    [this, ForWorld](const FRedwoodAnswer &Answer) {
+      if (!ForWorld.IsValid() || ForWorld.Get() != GetWorld()) {
+        return;
+      }
+      if (Answer.Error.IsEmpty()) {
+        UE_LOG(LogRedwood, Log, TEXT("Loaded initial data"));
+        PostInitialDataLoad(Answer.Object);
+        return;
+      }
+
+      // Nothing is saved before this succeeds, so that an empty world never
+      // overwrites the saved one.
+      const float Seconds =
+        FRedwoodRequests::GetRetrySeconds(InitialDataAttempts++);
+      UE_LOG(
+        LogRedwood,
+        Error,
+        TEXT("Failed to load initial data, trying again in %.0f seconds: %s"),
+        Seconds,
+        *Answer.Error
+      );
+      GetGameInstance()->GetTimerManager().SetTimer(
+        InitialDataTimer,
+        this,
+        &URedwoodServerGameSubsystem::RequestInitialData,
+        Seconds,
+        false
+      );
+    }
+  );
 }
 
 void URedwoodServerGameSubsystem::PostInitialDataLoad(
@@ -2099,6 +2298,12 @@ void URedwoodServerGameSubsystem::UpdateSyncItemData(
 }
 
 void URedwoodServerGameSubsystem::FlushZoneData() {
+  if (URedwoodCommonGameSubsystem::ShouldUseBackend(GetWorld()) &&
+      !IsSidecarConnected()) {
+    // What changed stays marked until there is a connection.
+    return;
+  }
+
   TSharedPtr<FJsonObject> ZoneData = MakeShareable(new FJsonObject);
 
   bool bZoneDataDirty = false;
@@ -2236,15 +2441,6 @@ void URedwoodServerGameSubsystem::FlushZoneData() {
 
   if (bZoneDataDirty) {
     if (URedwoodCommonGameSubsystem::ShouldUseBackend(GetWorld())) {
-      if (Sidecar == nullptr || !Sidecar.IsValid() || !Sidecar->bIsConnected) {
-        UE_LOG(
-          LogRedwood,
-          Error,
-          TEXT("Sidecar is not connected; cannot flush zone data")
-        );
-        return;
-      }
-
       Sidecar->Emit(
         TEXT("realm:servers:session:persistence:update-zone"), ZoneData
       );
@@ -2335,8 +2531,13 @@ void URedwoodServerGameSubsystem::RegisterSyncComponent(
 void URedwoodServerGameSubsystem::SendNewSyncItemToSidecar(
   URedwoodSyncComponent *InComponent
 ) {
-  if (URedwoodCommonGameSubsystem::ShouldUseBackend(GetWorld()) &&
-      Sidecar.IsValid() && Sidecar->bIsConnected) {
+  if (URedwoodCommonGameSubsystem::ShouldUseBackend(GetWorld())) {
+    if (!IsSidecarConnected()) {
+      // The reconnect sends it.
+      DelayedNewSyncItems.Add(InComponent);
+      return;
+    }
+
     TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
 
     TSharedPtr<FJsonObject> StateObject = MakeShareable(new FJsonObject);
@@ -2378,13 +2579,12 @@ void URedwoodServerGameSubsystem::SendNewSyncItemToSidecar(
 }
 
 void URedwoodServerGameSubsystem::SendNewSyncForPersistentItemsToSidecar() {
-  for (auto It = DelayedNewSyncItems.CreateIterator(); It; ++It) {
-    TWeakObjectPtr<URedwoodSyncComponent> WeakSyncItemComponent = *It;
-
-    if (URedwoodSyncComponent *SyncItemComponent = WeakSyncItemComponent.Get()) {
+  const TSet<TWeakObjectPtr<URedwoodSyncComponent>> NewItems =
+    MoveTemp(DelayedNewSyncItems);
+  DelayedNewSyncItems.Reset();
+  for (const TWeakObjectPtr<URedwoodSyncComponent> &NewItem : NewItems) {
+    if (URedwoodSyncComponent *SyncItemComponent = NewItem.Get()) {
       SendNewSyncItemToSidecar(SyncItemComponent);
-    } else {
-      It.RemoveCurrent(); // remove dead entry safely
     }
   }
 }
@@ -2403,12 +2603,13 @@ void URedwoodServerGameSubsystem::PutBlob(
     MakeShareable(new FJsonValueBinary(Value));
   Payload->SetField(TEXT("blob"), BinaryValue);
 
-  Sidecar->Emit(TEXT("realm:blobs:put"), Payload, [OnComplete](auto Response) {
-    TSharedPtr<FJsonObject> MessageStruct = Response[0]->AsObject();
-    FString Error = MessageStruct->GetStringField(TEXT("error"));
-
-    OnComplete.ExecuteIfBound(Error);
-  });
+  SendToSidecar(
+    TEXT("realm:blobs:put"),
+    Payload,
+    [OnComplete](const FRedwoodAnswer &Answer) {
+      OnComplete.ExecuteIfBound(Answer.Error);
+    }
+  );
 }
 
 void URedwoodServerGameSubsystem::GetBlob(
@@ -2419,29 +2620,24 @@ void URedwoodServerGameSubsystem::GetBlob(
   Payload->SetStringField(TEXT("id"), "game-server");
   Payload->SetStringField(TEXT("key"), Key);
 
-  Sidecar
-    ->Emit(TEXT("realm:blobs:get"), Payload, [this, OnComplete](auto Response) {
-      TSharedPtr<FJsonObject> MessageStruct = Response[0]->AsObject();
-      FString Error = MessageStruct->GetStringField(TEXT("error"));
-
-      if (!Error.IsEmpty()) {
-        FRedwoodGetBlobOutput Output;
-        Output.Error = Error;
-        OnComplete.ExecuteIfBound(Output);
-        return;
-      }
-
+  SendToSidecar(
+    TEXT("realm:blobs:get"),
+    Payload,
+    [OnComplete](const FRedwoodAnswer &Answer) {
       FRedwoodGetBlobOutput Output;
-
-      TSharedPtr<FJsonValue> Value = MessageStruct->TryGetField(TEXT("blob"));
-      if (Value.IsValid() && FJsonValueBinary::IsBinary(Value)) {
-        Output.Blob = FJsonValueBinary::AsBinary(Value);
-      } else {
-        Output.Error = TEXT("Failed to parse blob");
+      Output.Error = Answer.Error;
+      if (Output.Error.IsEmpty()) {
+        const TSharedPtr<FJsonValue> Value =
+          Answer.Object->TryGetField(TEXT("blob"));
+        if (Value.IsValid() && FJsonValueBinary::IsBinary(Value)) {
+          Output.Blob = FJsonValueBinary::AsBinary(Value);
+        } else {
+          Output.Error = TEXT("Failed to parse blob");
+        }
       }
-
       OnComplete.ExecuteIfBound(Output);
-    });
+    }
+  );
 }
 
 void URedwoodServerGameSubsystem::PutSaveGame(
@@ -2497,19 +2693,14 @@ void URedwoodServerGameSubsystem::EmitPersistentItemsRequest(
   TSharedPtr<FJsonObject> Payload,
   FRedwoodPersistentItemsOutputDelegate OnOutput
 ) {
-  if (!Sidecar.IsValid() || !Sidecar->bIsConnected) {
+  SendToSidecar(EventName, Payload, [OnOutput](const FRedwoodAnswer &Answer) {
     FRedwoodPersistentItemsOutput Output;
-    Output.Error = TEXT("Sidecar is not connected");
+    if (Answer.Object.IsValid()) {
+      Output =
+        URedwoodCommonGameSubsystem::ParsePersistentItemsOutput(Answer.Object);
+    }
+    Output.Error = Answer.Error;
     OnOutput.ExecuteIfBound(Output);
-    return;
-  }
-
-  Sidecar->Emit(EventName, Payload, [OnOutput](auto Response) {
-    OnOutput.ExecuteIfBound(
-      URedwoodCommonGameSubsystem::ParsePersistentItemsOutput(
-        Response[0]->AsObject()
-      )
-    );
   });
 }
 
@@ -2518,26 +2709,26 @@ void URedwoodServerGameSubsystem::EmitPersistentItemsTreeRequest(
   TSharedPtr<FJsonObject> Payload,
   FRedwoodPersistentItemsTreeOutputDelegate OnOutput
 ) {
-  if (!Sidecar.IsValid() || !Sidecar->bIsConnected) {
-    FRedwoodPersistentItemsTreeOutput Output;
-    Output.Error = TEXT("Sidecar is not connected");
-    OnOutput.ExecuteIfBound(Output);
-    return;
-  }
-
   // The parsed nodes are UObjects, so they need an owner that outlives
   // the parse; the subsystem is the longest-lived thing in reach here.
   // Callers that hold onto the result past the callback should keep it
   // in a UPROPERTY, as the async Blueprint nodes do.
   TWeakObjectPtr<URedwoodServerGameSubsystem> WeakThis(this);
 
-  Sidecar->Emit(EventName, Payload, [OnOutput, WeakThis](auto Response) {
-    OnOutput.ExecuteIfBound(
-      URedwoodCommonGameSubsystem::ParsePersistentItemsTreeOutput(
-        Response[0]->AsObject(), WeakThis.Get()
-      )
-    );
-  });
+  SendToSidecar(
+    EventName,
+    Payload,
+    [OnOutput, WeakThis](const FRedwoodAnswer &Answer) {
+      FRedwoodPersistentItemsTreeOutput Output;
+      if (Answer.Object.IsValid()) {
+        Output = URedwoodCommonGameSubsystem::ParsePersistentItemsTreeOutput(
+          Answer.Object, WeakThis.Get()
+        );
+      }
+      Output.Error = Answer.Error;
+      OnOutput.ExecuteIfBound(Output);
+    }
+  );
 }
 
 void URedwoodServerGameSubsystem::FetchPersistentItems(
@@ -2592,15 +2783,6 @@ void URedwoodServerGameSubsystem::SendNearbyChatMessage(
   const FVector &Location,
   const TArray<FString> &RecipientCharacterIds
 ) {
-  if (!Sidecar.IsValid() || !Sidecar->bIsConnected) {
-    UE_LOG(
-      LogRedwood,
-      Error,
-      TEXT("Can't send a nearby chat message without a sidecar connection")
-    );
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("id"), InstanceId);
   Payload->SetStringField(TEXT("senderCharacterId"), SenderCharacterId);
@@ -2615,19 +2797,16 @@ void URedwoodServerGameSubsystem::SendNearbyChatMessage(
   }
   Payload->SetArrayField(TEXT("recipientCharacterIds"), Recipients);
 
-  Sidecar->Emit(
+  SendToSidecar(
     TEXT("realm:chat:nearby:send"),
     Payload,
-    [](auto Response) {
-      TSharedPtr<FJsonObject> Object = Response[0]->AsObject();
-      FString Error;
-      Object->TryGetStringField(TEXT("error"), Error);
-      if (!Error.IsEmpty()) {
+    [](const FRedwoodAnswer &Answer) {
+      if (!Answer.Error.IsEmpty()) {
         UE_LOG(
           LogRedwood,
           Error,
           TEXT("Failed to send nearby chat message: %s"),
-          *Error
+          *Answer.Error
         );
       }
     }
@@ -2749,29 +2928,16 @@ void URedwoodServerGameSubsystem::MovePersistentItemsToWorld(
 void URedwoodServerGameSubsystem::DeletePersistentItems(
   const TArray<FString> &ItemIds, FRedwoodErrorOutputDelegate OnOutput
 ) {
-  if (!Sidecar.IsValid() || !Sidecar->bIsConnected) {
-    OnOutput.ExecuteIfBound(TEXT("Sidecar is not connected"));
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetArrayField(
     TEXT("itemIds"), RedwoodMakeJsonStringArray(ItemIds)
   );
 
-  Sidecar->Emit(
+  SendToSidecar(
     TEXT("realm:servers:session:items:delete"),
     Payload,
-    [OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageStruct = Response[0]->AsObject();
-      FString Error;
-      if (MessageStruct.IsValid()) {
-        MessageStruct->TryGetStringField(TEXT("error"), Error);
-      } else {
-        Error = TEXT("Invalid response from backend");
-      }
-
-      OnOutput.ExecuteIfBound(Error);
+    [OnOutput](const FRedwoodAnswer &Answer) {
+      OnOutput.ExecuteIfBound(Answer.Error);
     }
   );
 }
@@ -2793,13 +2959,6 @@ void URedwoodServerGameSubsystem::GetParty(
   const FString &PlayerId,
   FRedwoodGetPartyOutputDelegate OnOutput
 ) {
-  if (!Sidecar.IsValid() || !Sidecar->bIsConnected) {
-    FRedwoodGetPartyOutput Output;
-    Output.Error = TEXT("Sidecar is not connected");
-    OnOutput.ExecuteIfBound(Output);
-    return;
-  }
-
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("id"), TEXT("game-server"));
 
@@ -2817,17 +2976,16 @@ void URedwoodServerGameSubsystem::GetParty(
     Payload->SetStringField(TEXT("playerId"), PlayerId);
   }
 
-  Sidecar->Emit(
+  SendToSidecar(
     TEXT("realm:parties:get:backend"),
     Payload,
-    [OnOutput](auto Response) {
-      TSharedPtr<FJsonObject> MessageObject = Response[0]->AsObject();
-
+    [OnOutput](const FRedwoodAnswer &Answer) {
       FRedwoodGetPartyOutput Output;
-      Output.Error = MessageObject->GetStringField(TEXT("error"));
+      Output.Error = Answer.Error;
 
-      const TSharedPtr<FJsonObject> *PartyObj;
-      if (MessageObject->TryGetObjectField(TEXT("party"), PartyObj)) {
+      const TSharedPtr<FJsonObject> *PartyObj = nullptr;
+      if (Answer.Object.IsValid() &&
+          Answer.Object->TryGetObjectField(TEXT("party"), PartyObj)) {
         Output.Party = URedwoodCommonGameSubsystem::ParseParty(*PartyObj);
       }
 
@@ -2975,11 +3133,10 @@ void URedwoodServerGameSubsystem::ClaimCharacterOps(APlayerState *PlayerState) {
   URedwoodPlayerStateComponent *Component = IsValid(PlayerState)
     ? PlayerState->FindComponentByClass<URedwoodPlayerStateComponent>()
     : nullptr;
-  if (
-    !IsValid(Component) || Component->RedwoodCharacter.Id.IsEmpty() ||
-    !Sidecar.IsValid() || !Sidecar->bIsConnected ||
-    !URedwoodCommonGameSubsystem::ShouldUseBackend(GetWorld())
-  ) {
+  if (!IsValid(Component) || Component->RedwoodCharacter.Id.IsEmpty() ||
+      // The reconnect claims them.
+      !IsSidecarConnected() ||
+      !URedwoodCommonGameSubsystem::ShouldUseBackend(GetWorld())) {
     return;
   }
 
@@ -2996,22 +3153,27 @@ void URedwoodServerGameSubsystem::ClaimCharacterOps(APlayerState *PlayerState) {
   Payload->SetArrayField(TEXT("characters"), Characters);
 
   TWeakObjectPtr<APlayerState> WeakPlayerState(PlayerState);
-  Sidecar->Emit(
+  SendToSidecar(
     TEXT("realm:characters:ops:claim"),
     Payload,
-    [this, WeakPlayerState](auto Response) {
+    [this, WeakPlayerState](const FRedwoodAnswer &Answer) {
       APlayerState *PlayerState = WeakPlayerState.Get();
-      TSharedPtr<FJsonObject> Message =
-        Response.Num() > 0 && Response[0].IsValid() ? Response[0]->AsObject()
-                                                    : nullptr;
-      if (!IsValid(PlayerState) || !Message.IsValid()) {
+      if (!IsValid(PlayerState)) {
         return;
       }
-      FString Error = Message->GetStringField(TEXT("error"));
-      if (!Error.IsEmpty()) {
-        UE_LOG(LogRedwood, Warning, TEXT("Failed to claim character ops: %s"), *Error);
+      if (!Answer.Error.IsEmpty()) {
+        UE_LOG(
+          LogRedwood,
+          Warning,
+          TEXT("Failed to claim character ops: %s"),
+          *Answer.Error
+        );
+        if (Answer.Error == RedwoodRequestErrors::NoAnswer) {
+          ClaimCharacterOps(PlayerState);
+        }
         return;
       }
+      const TSharedPtr<FJsonObject> &Message = Answer.Object;
       const TArray<TSharedPtr<FJsonValue>> *Ops = nullptr;
       if (!Message->TryGetArrayField(TEXT("ops"), Ops)) {
         return;
@@ -3158,13 +3320,9 @@ void URedwoodServerGameSubsystem::ApplyCharacterOp(
     Outcome->SetStringField(TEXT("outcome"), TEXT("applied"));
     Component->PendingOpOutcomes.Add(Outcome);
 
-    APlayerController *PlayerController =
-      Cast<APlayerController>(PlayerState->GetOwningController());
-    UWorld *World = PlayerState->GetWorld();
-    AGameModeBase *GameMode = IsValid(World) ? World->GetAuthGameMode() : nullptr;
-    if (IsValid(PlayerController) && IsValid(GameMode) && IsValid(GameMode->GameSession)) {
-      GameMode->GameSession->KickPlayer(PlayerController, FText::FromString(Reason));
-    }
+    KickPlayer(
+      Cast<APlayerController>(PlayerState->GetOwningController()), Reason
+    );
     return;
   }
 

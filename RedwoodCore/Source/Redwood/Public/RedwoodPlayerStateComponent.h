@@ -162,6 +162,9 @@ public:
 
   bool bRanPostLogin = false;
 
+  // The last save failed, so the next one has everything.
+  bool bSaveEverything = false;
+
 private:
   UFUNCTION()
   void OnRep_PartyId();

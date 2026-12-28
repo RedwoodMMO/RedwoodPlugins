@@ -99,6 +99,26 @@ public:
   UPROPERTY(BlueprintReadOnly, Category = "Redwood")
   FString SidecarUri;
 
+  // Connects to the sidecar. It happens by itself, unless
+  // URedwoodSettings::bServersAutoConnectToSidecar is off.
+  void InitializeSidecar();
+
+  // Sends a request to the sidecar. `Callback` runs once: with the answer, or
+  // with an error when there is none.
+  void SendToSidecar(
+    const FString &Event,
+    const TSharedPtr<FJsonObject> &Payload,
+    FRedwoodPendingRequests::FCallback Callback
+  );
+
+  // Saves a player who leaves, and tells the backend that they left. Both are
+  // repeated until the backend has the save or refuses it.
+  void HandlePlayerLeft(APlayerState *PlayerState);
+
+  static void KickPlayer(
+    APlayerController *PlayerController, const FString &Reason
+  );
+
   /**
    * Travel the specified player to a new zone transform.
    * @param bShouldStitch This is a WIP feature that you likely
@@ -203,6 +223,8 @@ private:
 public:
   void FlushZoneData();
 
+  // Loads what was saved for this server. It is repeated until it succeeds, and
+  // then `OnComplete` runs.
   void InitialDataLoad(FRedwoodDelegate OnComplete);
 
   void RegisterSyncComponent(
@@ -355,8 +377,28 @@ private:
     SyncItemTypesByPrimaryAssetId;
   TMap<FString, TWeakObjectPtr<URedwoodSyncComponent>> SyncItemComponentsById;
 
-  void InitializeSidecar();
   void SendUpdateToSidecar();
+  bool IsSidecarConnected() const;
+  void HandleSidecarReconnected();
+  bool bSidecarWasConnected = false;
+  bool bSidecarLost = false;
+
+  void SendTransfer(
+    APlayerController *PlayerController, const TSharedPtr<FJsonObject> &Payload
+  );
+
+  // Players who left, until the backend has their last save
+  struct FDeparture {
+    TSharedPtr<FJsonObject> Save;
+    TSharedPtr<FJsonObject> Left;
+    int32 Attempts = 0;
+    bool bSent = false;
+  };
+  TMap<int32, FDeparture> Departures;
+  int32 LastDeparture = 0;
+  FTimerHandle DeparturesTimer;
+  void SendDepartures();
+  void SendDeparture(int32 Id);
 
   void EmitPersistentItemsRequest(
     const FString &EventName,
@@ -391,6 +433,11 @@ private:
   TSet<TWeakObjectPtr<URedwoodSyncComponent>> DelayedNewSyncItems;
   bool bInitialDataLoaded = false;
   FRedwoodDelegate InitialDataLoadCompleteDelegate;
+  // Whose game mode asked for it
+  TWeakObjectPtr<UWorld> InitialDataWorld;
+  FTimerHandle InitialDataTimer;
+  int32 InitialDataAttempts = 0;
+  void RequestInitialData();
   void PostInitialDataLoad(TSharedPtr<FJsonObject> ZoneJsonObject);
 
   void UpdateSyncItem(FRedwoodSyncItem &Item);
