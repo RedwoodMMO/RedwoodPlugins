@@ -72,6 +72,26 @@ public:
   int32 UpdateIntervals = 0;
 
   /**
+   * When true (default), a change to the base or current value of any persisted
+   * attribute marks this ASC dirty. Values are compared with the last save, so
+   * it doesn't matter how they were changed. Attributes excluded by
+   * AttributeInclusionMode/AttributeInclusionArray are not compared.
+   *
+   * When false, only effects and abilities mark this ASC dirty, and you need to
+   * call MarkDirty() yourself after changing an attribute any other way.
+   */
+  UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Redwood")
+  bool bMarkDirtyOnAttributeChange = true;
+
+  /**
+   * Attributes that don't mark this ASC dirty when they change. They're still
+   * persisted whenever this ASC is saved for another reason. Use this for
+   * attributes that change all the time but aren't worth a save (e.g. Stamina).
+   */
+  UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Redwood")
+  TArray<FGameplayAttribute> AttributesIgnoredForDirty;
+
+  /**
    * When false (default), the ASC deserializes its persisted data automatically
    * in response to the usual triggers.
    *
@@ -107,6 +127,10 @@ public:
     bDirty = true;
   }
 
+  /**
+   * Attribute changes are only noticed when the next save is considered, so this
+   * can still be false right after an attribute changed.
+   */
   UFUNCTION(BlueprintCallable, Category = "Redwood")
   bool IsDirty() const {
     return bDirty;
@@ -135,8 +159,18 @@ private:
   void RedwoodPlayerStateCharacterUpdated();
   void RedwoodPlayerStateCharacterUpdatedRun();
 
+  bool ShouldPersistAttribute(const FGameplayAttribute &Attribute) const;
+
+  // The base and current values of every attribute that marks this ASC dirty
+  TArray<float> CollectTrackedAttributeValues() const;
+
   bool bDirty = false;
 
   // Starts at the maximum so that the first change is saved right away
   int32 IntervalsSinceSave = MAX_int32;
+
+  // False until the persisted data was loaded (or replaced by a save), so that
+  // initial attribute values never overwrite data that isn't loaded yet
+  bool bTrackAttributes = false;
+  TArray<float> SavedAttributeValues;
 };
