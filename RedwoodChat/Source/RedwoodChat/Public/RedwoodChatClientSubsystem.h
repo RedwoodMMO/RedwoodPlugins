@@ -22,13 +22,13 @@
  *
  *   Director  accounts    direct-to-player, guild, account rooms
  *   Realm     characters  direct-to-character, realm, party, proxy, shard,
- *                         nearby, realm rooms
+ *                         nearby, team, realm rooms
  *
- * Two behaviours worth knowing:
+ * Three behaviours worth knowing:
  *
- * - Ambient channels (realm, proxy, shard, nearby) only arrive while you have
- *   joined them. Joining is a subscription rather than a presence: nobody is
- *   told you are there, and nothing is waiting for you when you return.
+ * - Ambient channels (realm, proxy, shard, nearby, team) only arrive while you
+ *   have joined them. Joining is a subscription rather than a presence: nobody
+ *   is told you are there, and nothing is waiting for you when you return.
  *   Joining a durable channel succeeds and does nothing, so a caller need not
  *   know which kind a channel is.
  *
@@ -37,6 +37,11 @@
  *   game server; see URedwoodServerGameSubsystem::SendNearbyChatMessage. Your
  *   game supplies the one hop this subsystem cannot: a Server RPC from the
  *   player to their game server.
+ *
+ * - Team messages are NOT sent from here either, because only the game server
+ *   knows the teams; see URedwoodServerGameSubsystem::SendTeamChatMessage. To
+ *   receive them, join the Team channel with the id of the game server instance
+ *   you are on, the same id as for Shard.
  */
 UCLASS(BlueprintType)
 class REDWOODCHAT_API URedwoodClientChatSubsystem
@@ -61,8 +66,8 @@ public:
   void InitializeChatConnection(FRedwoodErrorOutputDelegate OnOutput);
 
   /**
-   * Ask to start receiving a channel. Required for realm, proxy, shard, and
-   * nearby; harmless on the rest, which are always delivered.
+   * Ask to start receiving a channel. Required for realm, proxy, shard,
+   * nearby, and team; harmless on the rest, which are always delivered.
    */
   UFUNCTION(BlueprintCallable, Category = "Redwood Chat")
   void JoinRoom(ERedwoodChatRoomType Type, FString Id);
