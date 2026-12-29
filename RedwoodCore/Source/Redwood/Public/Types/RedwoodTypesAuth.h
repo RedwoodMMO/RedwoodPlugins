@@ -84,3 +84,36 @@ UDELEGATE()
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(
   FRedwoodAuthUpdateDynamicDelegate, FRedwoodAuthUpdate, Data
 );
+
+// An account that was approved in the browser, but isn't linked yet
+USTRUCT(BlueprintType)
+struct FRedwoodPlayerAuthApproval {
+  GENERATED_BODY()
+
+  UPROPERTY(BlueprintReadWrite, Category = "Redwood")
+  FString Error;
+
+  // discord or twitch
+  UPROPERTY(BlueprintReadWrite, Category = "Redwood")
+  FString Provider;
+
+  // The account's id at the provider
+  UPROPERTY(BlueprintReadWrite, Category = "Redwood")
+  FString ProviderId;
+
+  // The account's name at the provider, to show to the player
+  UPROPERTY(BlueprintReadWrite, Category = "Redwood")
+  FString AccountName;
+
+  // For ConfirmPlayerAuthLink
+  UPROPERTY(BlueprintReadWrite, Category = "Redwood")
+  FString LinkToken;
+};
+
+typedef TDelegate<void(const FRedwoodPlayerAuthApproval &)>
+  FRedwoodPlayerAuthApprovalDelegate;
+
+UDELEGATE()
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(
+  FRedwoodPlayerAuthApprovalDynamicDelegate, FRedwoodPlayerAuthApproval, Data
+);

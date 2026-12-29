@@ -114,7 +114,7 @@ class REDWOOD_API URedwoodAsync_LinkPlayerAuthWithDiscord
 public:
   virtual void Activate() override {
     Target->LinkPlayerAuthWithDiscord(
-      FRedwoodListPlayerAuthsOutputDelegate::CreateLambda([this](auto Output) {
+      FRedwoodPlayerAuthApprovalDelegate::CreateLambda([this](auto Output) {
         OnOutput.Broadcast(Output);
         SetReadyToDestroy();
       })
@@ -140,7 +140,7 @@ public:
   };
 
   UPROPERTY(BlueprintAssignable)
-  FRedwoodListPlayerAuthsOutputDynamicDelegate OnOutput;
+  FRedwoodPlayerAuthApprovalDynamicDelegate OnOutput;
 
   UPROPERTY()
   URedwoodClientGameSubsystem *Target;
@@ -153,7 +153,7 @@ class REDWOOD_API URedwoodAsync_LinkPlayerAuthWithTwitch
 public:
   virtual void Activate() override {
     Target->LinkPlayerAuthWithTwitch(
-      FRedwoodListPlayerAuthsOutputDelegate::CreateLambda([this](auto Output) {
+      FRedwoodPlayerAuthApprovalDelegate::CreateLambda([this](auto Output) {
         OnOutput.Broadcast(Output);
         SetReadyToDestroy();
       })
@@ -179,10 +179,61 @@ public:
   };
 
   UPROPERTY(BlueprintAssignable)
+  FRedwoodPlayerAuthApprovalDynamicDelegate OnOutput;
+
+  UPROPERTY()
+  URedwoodClientGameSubsystem *Target;
+};
+
+UCLASS()
+class REDWOOD_API URedwoodAsync_ConfirmPlayerAuthLink
+  : public UBlueprintAsyncActionBase {
+  GENERATED_BODY()
+public:
+  virtual void Activate() override {
+    Target->ConfirmPlayerAuthLink(
+      LinkToken,
+      bAccept,
+      FRedwoodListPlayerAuthsOutputDelegate::CreateLambda([this](auto Output) {
+        OnOutput.Broadcast(Output);
+        SetReadyToDestroy();
+      })
+    );
+  };
+
+  UFUNCTION(
+    BlueprintCallable,
+    meta =
+      (BlueprintInternalUseOnly = "true",
+       Category = "Redwood",
+       WorldContext = "WorldContextObject")
+  )
+  static URedwoodAsync_ConfirmPlayerAuthLink *ConfirmPlayerAuthLink(
+    URedwoodClientGameSubsystem *Target,
+    UObject *WorldContextObject,
+    const FString &LinkToken,
+    bool bAccept
+  ) {
+    URedwoodAsync_ConfirmPlayerAuthLink *Action =
+      NewObject<URedwoodAsync_ConfirmPlayerAuthLink>();
+    Action->Target = Target;
+    Action->LinkToken = LinkToken;
+    Action->bAccept = bAccept;
+    Action->RegisterWithGameInstance(WorldContextObject);
+    return Action;
+  };
+
+  UPROPERTY(BlueprintAssignable)
   FRedwoodListPlayerAuthsOutputDynamicDelegate OnOutput;
 
   UPROPERTY()
   URedwoodClientGameSubsystem *Target;
+
+  UPROPERTY()
+  FString LinkToken;
+
+  UPROPERTY()
+  bool bAccept = false;
 };
 
 UCLASS()

@@ -56,6 +56,11 @@ DECLARE_DYNAMIC_DELEGATE_OneParam(
   Data
 );
 
+UDELEGATE()
+DECLARE_DYNAMIC_DELEGATE_OneParam(
+  FRedwoodPlayerAuthApprovalDynamicCallback, FRedwoodPlayerAuthApproval, Data
+);
+
 // Blobs and save games
 
 UDELEGATE()

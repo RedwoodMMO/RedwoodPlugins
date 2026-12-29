@@ -153,12 +153,12 @@ public:
   UFUNCTION(ScriptCallable)
   static void LinkPlayerAuthWithDiscord(
     URedwoodClientGameSubsystem *Subsystem,
-    const FRedwoodListPlayerAuthsOutputDynamicCallback &OnOutput
+    const FRedwoodPlayerAuthApprovalDynamicCallback &OnOutput
   ) {
     Subsystem->LinkPlayerAuthWithDiscord(
       RW_FWD(
-        FRedwoodListPlayerAuthsOutputDelegate,
-        FRedwoodListPlayerAuthsOutput,
+        FRedwoodPlayerAuthApprovalDelegate,
+        FRedwoodPlayerAuthApproval,
         OnOutput
       )
     );
@@ -167,9 +167,27 @@ public:
   UFUNCTION(ScriptCallable)
   static void LinkPlayerAuthWithTwitch(
     URedwoodClientGameSubsystem *Subsystem,
-    const FRedwoodListPlayerAuthsOutputDynamicCallback &OnOutput
+    const FRedwoodPlayerAuthApprovalDynamicCallback &OnOutput
   ) {
     Subsystem->LinkPlayerAuthWithTwitch(
+      RW_FWD(
+        FRedwoodPlayerAuthApprovalDelegate,
+        FRedwoodPlayerAuthApproval,
+        OnOutput
+      )
+    );
+  }
+
+  UFUNCTION(ScriptCallable)
+  static void ConfirmPlayerAuthLink(
+    URedwoodClientGameSubsystem *Subsystem,
+    const FString &LinkToken,
+    bool bAccept,
+    const FRedwoodListPlayerAuthsOutputDynamicCallback &OnOutput
+  ) {
+    Subsystem->ConfirmPlayerAuthLink(
+      LinkToken,
+      bAccept,
       RW_FWD(
         FRedwoodListPlayerAuthsOutputDelegate,
         FRedwoodListPlayerAuthsOutput,

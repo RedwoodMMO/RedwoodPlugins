@@ -122,10 +122,20 @@ public:
     FRedwoodListPlayerAuthsOutputDelegate OnOutput
   );
 
-  // Like LinkPlayerAuth, but the player approves it in the browser
-  void LinkPlayerAuthWithDiscord(FRedwoodListPlayerAuthsOutputDelegate OnOutput
+  // The player approves an account in the browser. That doesn't link it yet:
+  // show the player AccountName, and send their answer with
+  // ConfirmPlayerAuthLink.
+  void LinkPlayerAuthWithDiscord(FRedwoodPlayerAuthApprovalDelegate OnOutput);
+  void LinkPlayerAuthWithTwitch(FRedwoodPlayerAuthApprovalDelegate OnOutput);
+
+  // Links the approved account, or drops it if the player doesn't accept.
+  // Answers with all logins. The token works once, within 2 minutes, and until
+  // the player logs out or reconnects.
+  void ConfirmPlayerAuthLink(
+    const FString &LinkToken,
+    bool bAccept,
+    FRedwoodListPlayerAuthsOutputDelegate OnOutput
   );
-  void LinkPlayerAuthWithTwitch(FRedwoodListPlayerAuthsOutputDelegate OnOutput);
 
   // Removes a login, except the last one that the player can use. Needs a
   // recent login, like LinkPlayerAuth.

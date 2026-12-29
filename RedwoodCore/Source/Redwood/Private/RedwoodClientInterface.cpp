@@ -193,6 +193,18 @@ static void ReadPlayerAuths(
   }
 }
 
+static void ReadPlayerAuthApproval(
+  const FJsonObject &Answer, FRedwoodPlayerAuthApproval &Output
+) {
+  const TSharedPtr<FJsonObject> *Account = nullptr;
+  if (Answer.TryGetObjectField(TEXT("account"), Account)) {
+    (*Account)->TryGetStringField(TEXT("provider"), Output.Provider);
+    (*Account)->TryGetStringField(TEXT("providerId"), Output.ProviderId);
+    (*Account)->TryGetStringField(TEXT("name"), Output.AccountName);
+  }
+  Answer.TryGetStringField(TEXT("linkToken"), Output.LinkToken);
+}
+
 static TArray<FRedwoodRealmContact> ReadContacts(
   const FJsonObject &Answer, const TCHAR *Field
 ) {
@@ -1177,19 +1189,19 @@ void URedwoodClientInterface::LinkPlayerAuth(
 }
 
 void URedwoodClientInterface::LinkPlayerAuthWithDiscord(
-  FRedwoodListPlayerAuthsOutputDelegate OnOutput
+  FRedwoodPlayerAuthApprovalDelegate OnOutput
 ) {
   LinkPlayerAuthInBrowser(TEXT("discord"), OnOutput);
 }
 
 void URedwoodClientInterface::LinkPlayerAuthWithTwitch(
-  FRedwoodListPlayerAuthsOutputDelegate OnOutput
+  FRedwoodPlayerAuthApprovalDelegate OnOutput
 ) {
   LinkPlayerAuthInBrowser(TEXT("twitch"), OnOutput);
 }
 
 void URedwoodClientInterface::LinkPlayerAuthInBrowser(
-  const FString &Provider, FRedwoodListPlayerAuthsOutputDelegate OnOutput
+  const FString &Provider, FRedwoodPlayerAuthApprovalDelegate OnOutput
 ) {
   TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
   Payload->SetStringField(TEXT("provider"), Provider);
@@ -1199,7 +1211,7 @@ void URedwoodClientInterface::LinkPlayerAuthInBrowser(
     TEXT("player:auths:link:oauth:initialize"),
     Payload,
     [this, Provider, OnOutput](const FRedwoodAnswer &Answer) {
-      FRedwoodListPlayerAuthsOutput Output;
+      FRedwoodPlayerAuthApproval Output;
       FString AuthorizationUrl;
       FString State;
       Output.Error =
@@ -1215,17 +1227,35 @@ void URedwoodClientInterface::LinkPlayerAuthInBrowser(
         MakeShareable(new FJsonObject);
       FinalizePayload->SetStringField(TEXT("provider"), Provider);
       FinalizePayload->SetStringField(TEXT("state"), State);
-      SendFor<FRedwoodListPlayerAuthsOutput>(
+      SendFor<FRedwoodPlayerAuthApproval>(
         ERedwoodConnection::Director,
         TEXT("player:auths:link:oauth:finalize"),
         FinalizePayload,
         OnOutput,
-        ReadPlayerAuths,
+        ReadPlayerAuthApproval,
         // The player is in the browser; the backend gives up after some
         // minutes.
         ERedwoodRequestLimit::Connection
       );
     }
+  );
+}
+
+void URedwoodClientInterface::ConfirmPlayerAuthLink(
+  const FString &LinkToken,
+  bool bAccept,
+  FRedwoodListPlayerAuthsOutputDelegate OnOutput
+) {
+  TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
+  Payload->SetStringField(TEXT("linkToken"), LinkToken);
+  Payload->SetBoolField(TEXT("accept"), bAccept);
+
+  SendFor<FRedwoodListPlayerAuthsOutput>(
+    ERedwoodConnection::Director,
+    TEXT("player:auths:link:oauth:confirm"),
+    Payload,
+    OnOutput,
+    ReadPlayerAuths
   );
 }
 

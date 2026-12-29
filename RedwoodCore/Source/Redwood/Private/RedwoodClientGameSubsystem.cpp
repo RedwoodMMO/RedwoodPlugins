@@ -257,22 +257,36 @@ void URedwoodClientGameSubsystem::LinkPlayerAuth(
 }
 
 void URedwoodClientGameSubsystem::LinkPlayerAuthWithDiscord(
-  FRedwoodListPlayerAuthsOutputDelegate OnOutput
+  FRedwoodPlayerAuthApprovalDelegate OnOutput
 ) {
   if (URedwoodCommonGameSubsystem::ShouldUseBackend(GetWorld())) {
     ClientInterface->LinkPlayerAuthWithDiscord(OnOutput);
   } else {
-    FRedwoodListPlayerAuthsOutput Output;
+    FRedwoodPlayerAuthApproval Output;
     Output.Error = TEXT("Cannot link logins without using a backend");
     OnOutput.ExecuteIfBound(Output);
   }
 }
 
 void URedwoodClientGameSubsystem::LinkPlayerAuthWithTwitch(
-  FRedwoodListPlayerAuthsOutputDelegate OnOutput
+  FRedwoodPlayerAuthApprovalDelegate OnOutput
 ) {
   if (URedwoodCommonGameSubsystem::ShouldUseBackend(GetWorld())) {
     ClientInterface->LinkPlayerAuthWithTwitch(OnOutput);
+  } else {
+    FRedwoodPlayerAuthApproval Output;
+    Output.Error = TEXT("Cannot link logins without using a backend");
+    OnOutput.ExecuteIfBound(Output);
+  }
+}
+
+void URedwoodClientGameSubsystem::ConfirmPlayerAuthLink(
+  const FString &LinkToken,
+  bool bAccept,
+  FRedwoodListPlayerAuthsOutputDelegate OnOutput
+) {
+  if (URedwoodCommonGameSubsystem::ShouldUseBackend(GetWorld())) {
+    ClientInterface->ConfirmPlayerAuthLink(LinkToken, bAccept, OnOutput);
   } else {
     FRedwoodListPlayerAuthsOutput Output;
     Output.Error = TEXT("Cannot link logins without using a backend");
