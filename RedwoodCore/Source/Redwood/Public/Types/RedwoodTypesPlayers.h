@@ -129,6 +129,9 @@ struct FRedwoodListExternalFriendsOutput {
   UPROPERTY(BlueprintReadWrite, Category = "Redwood")
   FString Error;
 
+  // There can be friends together with an error, when only a part of the work
+  // failed. For a friend with bIsRedwoodPlayer false it's then not known whether
+  // they are a player.
   UPROPERTY(BlueprintReadWrite, Category = "Redwood")
   TArray<FRedwoodExternalFriend> Friends;
 };

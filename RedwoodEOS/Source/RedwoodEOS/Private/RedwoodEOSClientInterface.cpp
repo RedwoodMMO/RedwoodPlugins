@@ -8,6 +8,9 @@
 #include "Interfaces/OnlinePresenceInterface.h"
 #include "OnlineSubsystem.h"
 #include "RedwoodClientInterface.h"
+#include "RedwoodSettings.h"
+
+#include "Containers/Ticker.h"
 
 namespace {
 void EndListEOSFriends(
@@ -152,7 +155,9 @@ void URedwoodEOSClientInterface::ListEOSFriends(
   }
 
   const FString ListName = EFriendsLists::ToString(EFriendsLists::Default);
+  const TSharedRef<bool> bReadEnded = MakeShared<bool>(false);
   const auto HandleRead = [OnOutput,
+                           bReadEnded,
                            Client = TWeakObjectPtr<URedwoodClientInterface>(
                              ClientInterface
                            )](
@@ -161,10 +166,11 @@ void URedwoodEOSClientInterface::ListEOSFriends(
                             const FString &ReadListName,
                             const FString &Error
                           ) {
-    // The game has ended.
-    if (!Client.IsValid()) {
+    // It took too long, or the game has ended.
+    if (*bReadEnded || !Client.IsValid()) {
       return;
     }
+    *bReadEnded = true;
 
     IOnlineSubsystem *Subsystem = IOnlineSubsystem::Get(EOS_SUBSYSTEM);
     const IOnlineFriendsPtr Interface =
@@ -214,17 +220,13 @@ void URedwoodEOSClientInterface::ListEOSFriends(
         [OnOutput, Friends, UserIds](
           const FRedwoodListExternalFriendsOutput &Found
         ) {
-          if (!Found.Error.IsEmpty()) {
-            EndListEOSFriends(OnOutput, Found.Error);
-            return;
-          }
-
           TMap<FString, FRedwoodPlayer> Players;
           for (const FRedwoodExternalFriend &Friend : Found.Friends) {
             Players.FindOrAdd(Friend.ProviderId, Friend.Player);
           }
 
           FRedwoodListExternalFriendsOutput Output;
+          Output.Error = Found.Error;
           Output.Friends = Friends;
           for (FRedwoodExternalFriend &Friend : Output.Friends) {
             if (const FRedwoodPlayer *Player =
@@ -259,7 +261,30 @@ void URedwoodEOSClientInterface::ListEOSFriends(
     );
   };
 
-  // Runs the callback also when it fails.
+  // EOS doesn't answer every read. Some engine versions don't when the player has
+  // no Epic friends (UE 5.4), others when the player logs out (UE 5.8).
+  const float TimeoutSeconds = GetDefault<URedwoodSettings>()->RequestTimeout;
+  // 0 is no limit
+  if (TimeoutSeconds > 0) {
+    FTSTicker::GetCoreTicker().AddTicker(
+      FTickerDelegate::CreateLambda(
+        [OnOutput,
+         bReadEnded,
+         Client = TWeakObjectPtr<URedwoodClientInterface>(ClientInterface)](float
+        ) {
+          if (!*bReadEnded && Client.IsValid()) {
+            *bReadEnded = true;
+            EndListEOSFriends(
+              OnOutput, TEXT("EOS did not answer with the friends list")
+            );
+          }
+          return false;
+        }
+      ),
+      TimeoutSeconds
+    );
+  }
+
   FriendsInterface->ReadFriendsList(
     0, ListName, FOnReadFriendsListComplete::CreateLambda(HandleRead)
   );

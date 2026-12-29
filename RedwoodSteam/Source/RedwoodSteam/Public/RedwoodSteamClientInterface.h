@@ -20,7 +20,8 @@ public:
   );
 
   // Reads the player's Steam friends and finds out which of them are Redwood
-  // players. The player must have logged in with LoginWithSteam.
+  // players. The player must have logged in with LoginWithSteam. If only
+  // finding the players fails, the output has the friends and an error.
   static void ListSteamFriends(
     URedwoodClientInterface *ClientInterface,
     FRedwoodListExternalFriendsOutputDelegate OnOutput

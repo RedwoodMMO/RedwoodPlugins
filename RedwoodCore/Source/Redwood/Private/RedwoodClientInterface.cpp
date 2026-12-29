@@ -1268,12 +1268,15 @@ void URedwoodClientInterface::LookupExternalFriendsFrom(
       [this, Provider, ProviderIds, End, Found, OnOutput](
         const FRedwoodListExternalFriendsOutput &Part
       ) {
-        if (!Part.Error.IsEmpty()) {
-          OnOutput.ExecuteIfBound(Part);
-          return;
-        }
         TArray<FRedwoodExternalFriend> FoundSoFar = Found;
         FoundSoFar.Append(Part.Friends);
+        if (!Part.Error.IsEmpty()) {
+          FRedwoodListExternalFriendsOutput Output;
+          Output.Error = Part.Error;
+          Output.Friends = FoundSoFar;
+          OnOutput.ExecuteIfBound(Output);
+          return;
+        }
         LookupExternalFriendsFrom(
           Provider, ProviderIds, End, FoundSoFar, OnOutput
         );

@@ -8,6 +8,9 @@
 #include "Interfaces/OnlinePresenceInterface.h"
 #include "OnlineSubsystem.h"
 #include "RedwoodClientInterface.h"
+#include "RedwoodSettings.h"
+
+#include "Containers/Ticker.h"
 
 namespace {
 void EndListSteamFriends(
@@ -69,6 +72,14 @@ void URedwoodSteamClientInterface::ListSteamFriends(
     return;
   }
 
+  const IOnlineIdentityPtr Identity = OnlineSub->GetIdentityInterface();
+  if (
+    !Identity.IsValid() || Identity->GetLoginStatus(0) != ELoginStatus::LoggedIn
+  ) {
+    EndListSteamFriends(OnOutput, TEXT("Not logged in to Steam"));
+    return;
+  }
+
   const IOnlineFriendsPtr FriendsInterface = OnlineSub->GetFriendsInterface();
   if (!FriendsInterface.IsValid()) {
     EndListSteamFriends(OnOutput, TEXT("Steam friends are not available"));
@@ -76,7 +87,9 @@ void URedwoodSteamClientInterface::ListSteamFriends(
   }
 
   const FString ListName = EFriendsLists::ToString(EFriendsLists::Default);
+  const TSharedRef<bool> bReadEnded = MakeShared<bool>(false);
   const auto HandleRead = [OnOutput,
+                           bReadEnded,
                            Client = TWeakObjectPtr<URedwoodClientInterface>(
                              ClientInterface
                            )](
@@ -85,10 +98,11 @@ void URedwoodSteamClientInterface::ListSteamFriends(
                             const FString &ReadListName,
                             const FString &Error
                           ) {
-    // The game has ended.
-    if (!Client.IsValid()) {
+    // It took too long, or the game has ended.
+    if (*bReadEnded || !Client.IsValid()) {
       return;
     }
+    *bReadEnded = true;
 
     IOnlineSubsystem *Subsystem = IOnlineSubsystem::Get(STEAM_SUBSYSTEM);
     const IOnlineFriendsPtr Interface =
@@ -128,17 +142,13 @@ void URedwoodSteamClientInterface::ListSteamFriends(
         [OnOutput, Friends](
           const FRedwoodListExternalFriendsOutput &Found
         ) {
-          if (!Found.Error.IsEmpty()) {
-            EndListSteamFriends(OnOutput, Found.Error);
-            return;
-          }
-
           TMap<FString, FRedwoodPlayer> Players;
           for (const FRedwoodExternalFriend &Friend : Found.Friends) {
             Players.FindOrAdd(Friend.ProviderId, Friend.Player);
           }
 
           FRedwoodListExternalFriendsOutput Output;
+          Output.Error = Found.Error;
           Output.Friends = Friends;
           for (FRedwoodExternalFriend &Friend : Output.Friends) {
             if (const FRedwoodPlayer *Player =
@@ -154,7 +164,29 @@ void URedwoodSteamClientInterface::ListSteamFriends(
     );
   };
 
-  // Runs the callback also when it fails.
+  // Steam forgets the read when it shuts down first.
+  const float TimeoutSeconds = GetDefault<URedwoodSettings>()->RequestTimeout;
+  // 0 is no limit
+  if (TimeoutSeconds > 0) {
+    FTSTicker::GetCoreTicker().AddTicker(
+      FTickerDelegate::CreateLambda(
+        [OnOutput,
+         bReadEnded,
+         Client = TWeakObjectPtr<URedwoodClientInterface>(ClientInterface)](float
+        ) {
+          if (!*bReadEnded && Client.IsValid()) {
+            *bReadEnded = true;
+            EndListSteamFriends(
+              OnOutput, TEXT("Steam did not answer with the friends list")
+            );
+          }
+          return false;
+        }
+      ),
+      TimeoutSeconds
+    );
+  }
+
   FriendsInterface->ReadFriendsList(
     0, ListName, FOnReadFriendsListComplete::CreateLambda(HandleRead)
   );
