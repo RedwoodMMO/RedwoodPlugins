@@ -58,14 +58,15 @@ protected:
 
 public:
   /**
-   * How many intervals of URedwoodGameMode(Base)::DatabasePersistenceInterval
-   * should this ASC persist? This allows to you persist ASC data less frequently
-   * than other data.
+   * The ASC persists at most once per this many intervals of
+   * URedwoodGameMode(Base)::DatabasePersistenceInterval. This allows you to
+   * persist ASC data less frequently than other data. Forced saves (e.g. when
+   * the player leaves) don't wait.
    *
    * For example, if you have a URedwoodGameMode(Base)::DatabasePersistenceInterval
-   * of 0.5 seconds and you set this variable to 3, this ASC will persist every
-   * 1.5 seconds (if there are changes). Keeping this set to 0 will not add any
-   * extra delays.
+   * of 0.5 seconds and you set this variable to 3, this ASC will persist at most
+   * every 1.5 seconds (if there are changes). Keeping this set to 0 will not add
+   * any extra delays.
    */
   UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Redwood")
   int32 UpdateIntervals = 0;
@@ -135,5 +136,7 @@ private:
   void RedwoodPlayerStateCharacterUpdatedRun();
 
   bool bDirty = false;
-  uint32 UpdateIntervalCounter = 0;
+
+  // Starts at the maximum so that the first change is saved right away
+  int32 IntervalsSinceSave = MAX_int32;
 };

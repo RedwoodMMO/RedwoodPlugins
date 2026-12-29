@@ -141,26 +141,32 @@ bool URedwoodAbilitySystemComponent::AddPersistedData(
     return false;
   }
 
-  if (bForce || !URedwoodCommonGameSubsystem::ShouldUseBackend(GetWorld()) || (IsDirty() && (UpdateIntervals <= 0 || UpdateIntervalCounter % UpdateIntervals == 0))) {
-    UpdateIntervalCounter = 0;
-    TSharedPtr<FJsonObject> AbilitySystemObject = SerializeASC();
+  if (IntervalsSinceSave < MAX_int32) {
+    IntervalsSinceSave++;
+  }
 
-    bool bReturnTrue = false;
-    if (AbilitySystemObject.IsValid()) {
-      JsonObject->SetObjectField(TEXT("abilitySystem"), AbilitySystemObject);
-      bReturnTrue = true;
-    }
+  bool bSave =
+    bForce || !URedwoodCommonGameSubsystem::ShouldUseBackend(World);
 
-    bDirty = false;
+  if (!bSave && IntervalsSinceSave >= UpdateIntervals) {
+    bSave = IsDirty();
+  }
 
-    return bReturnTrue;
-  } else if (URedwoodCommonGameSubsystem::ShouldUseBackend(GetWorld()) && UpdateIntervals > 0) {
-    UpdateIntervalCounter++;
-
+  if (!bSave) {
+    // Stays dirty, so a change is saved once enough intervals have passed
     return false;
   }
 
-  return false;
+  IntervalsSinceSave = 0;
+  bDirty = false;
+
+  TSharedPtr<FJsonObject> AbilitySystemObject = SerializeASC();
+  if (!AbilitySystemObject.IsValid()) {
+    return false;
+  }
+
+  JsonObject->SetObjectField(TEXT("abilitySystem"), AbilitySystemObject);
+  return true;
 }
 
 void URedwoodAbilitySystemComponent::OnControllerChanged(
