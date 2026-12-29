@@ -50,8 +50,8 @@ UTexture2D *URedwoodQrCodeLibrary::MakeQrCodeTexture(
     return nullptr;
   }
 
-  // The largest code with these limits is 7760 pixels wide
-  const int32 Scale = FMath::Clamp(PixelsPerModule, 1, 40);
+  // The largest code with these limits is 3088 pixels wide
+  const int32 Scale = FMath::Clamp(PixelsPerModule, 1, 16);
   const int32 Border = FMath::Clamp(QuietZoneModules, 0, 8);
   const int32 Width = (Size + Border * 2) * Scale;
 

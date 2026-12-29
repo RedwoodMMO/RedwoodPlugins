@@ -27,6 +27,7 @@ public:
   // Makes a texture to show in the UI. Keep it alive with a property or a
   // widget's brush, like any other texture. Scanners need the light border
   // around the code, and dark modules on a light background.
+  // A module is at most 16 pixels wide, and the border at most 8 modules.
   // Returns null if the text is too long, and on dedicated servers.
   UFUNCTION(BlueprintCallable, Category = "Redwood")
   static UTexture2D *MakeQrCodeTexture(
