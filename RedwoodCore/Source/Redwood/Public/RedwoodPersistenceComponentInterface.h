@@ -20,4 +20,11 @@ public:
   virtual bool AddPersistedData(
     TSharedPtr<FJsonObject> JsonObject, bool bForce
   ) = 0;
+
+  // Return false while the component still has its defaults instead of what was
+  // saved. If it is on the pawn of a player who leaves then, the last save
+  // doesn't have it. Other saves don't ask.
+  virtual bool IsPersistedDataLoaded() const {
+    return true;
+  }
 };

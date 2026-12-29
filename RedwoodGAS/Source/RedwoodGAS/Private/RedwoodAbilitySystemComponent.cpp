@@ -8,8 +8,6 @@
 #include "RedwoodSkipOfflinePeriodsGameplayEffectComponent.h"
 
 #include "AbilitySystemGlobals.h"
-#include "GameFramework/Controller.h"
-#include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerState.h"
 #include "GameplayEffect.h"
 #include "GameplayEffectTypes.h"
@@ -137,20 +135,6 @@ void URedwoodAbilitySystemComponent::BeginPlay() {
 bool URedwoodAbilitySystemComponent::AddPersistedData(
   TSharedPtr<FJsonObject> JsonObject, bool bForce
 ) {
-  if (bForce && !bPersistedDataLoaded && !IsDirty()) {
-    // The pawn of a player who leaves before ReinitializeASC was called would
-    // replace their saved abilities with the defaults.
-    const APawn *Pawn = Cast<APawn>(GetOwner());
-    const AController *Controller = Pawn ? Pawn->GetController() : nullptr;
-    if (
-      Pawn &&
-      (Pawn->IsActorBeingDestroyed() ||
-       (Controller && Controller->IsActorBeingDestroyed()))
-    ) {
-      return false;
-    }
-  }
-
   UWorld *World = GetWorld();
 
   if (!IsValid(World)) {

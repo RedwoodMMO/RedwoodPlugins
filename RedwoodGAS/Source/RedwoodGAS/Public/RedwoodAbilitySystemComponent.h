@@ -33,6 +33,9 @@ public:
   //~ Begin IRedwoodPersistenceComponentInterface Interface
   bool AddPersistedData(TSharedPtr<FJsonObject> JsonObject, bool bForce)
     override;
+  bool IsPersistedDataLoaded() const override {
+    return bPersistedDataLoaded;
+  }
   //~ End IRedwoodPersistenceComponentInterface Interface
 
 protected:
@@ -78,7 +81,7 @@ public:
    * Deserialization is instead driven explicitly by calling ReinitializeASC(),
    * letting you control its timing relative to your own ASC setup. That call
    * also tells the ASC that the data is loaded: if the ASC is on a pawn and the
-   * player leaves before it, the last save only has the ASC if it is dirty.
+   * player leaves before it, the last save doesn't have the ASC.
    *
    * This can be set in the Blueprint editor or in the C++ CDO of a child class.
    */

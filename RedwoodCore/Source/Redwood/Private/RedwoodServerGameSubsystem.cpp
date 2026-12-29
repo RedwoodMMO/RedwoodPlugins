@@ -2078,7 +2078,10 @@ TSharedPtr<FJsonObject> URedwoodServerGameSubsystem::CreateCharacterDataObject(
            ComponentInterface : PersistenceComponents) {
       IRedwoodPersistenceComponentInterface *PersistenceComponent =
         ComponentInterface.GetInterface();
-      if (PersistenceComponent) {
+      if (
+        PersistenceComponent &&
+        (!OnlyPawn || PersistenceComponent->IsPersistedDataLoaded())
+      ) {
         if (PersistenceComponent->AddPersistedData(CharacterObject, bForce)) {
           bIsDirty = true;
         }
