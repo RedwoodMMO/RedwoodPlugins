@@ -175,25 +175,17 @@ TSharedPtr<FJsonObject> URedwoodClientChatSubsystem::MakeRequest() const {
 }
 
 void URedwoodClientChatSubsystem::BindReceive(ERedwoodConnection Connection) {
-  const TSharedPtr<FSocketIONative> Socket = Client->GetConnection(Connection);
-  if (!Socket.IsValid()) {
-    return;
-  }
-
   const bool bCharacterSpace = Connection == ERedwoodConnection::Realm;
   TWeakObjectPtr<URedwoodClientChatSubsystem> WeakChat = this;
-  Socket->OnEvent(
+  Client->ListenTo(
+    Connection,
     TEXT("chat:received"),
-    [WeakChat, bCharacterSpace](
-      const FString &Event, const TSharedPtr<FJsonValue> &Message
-    ) {
+    [WeakChat, bCharacterSpace](const TSharedPtr<FJsonValue> &Message) {
       const TSharedPtr<FJsonObject> Object = Message->AsObject();
       if (Object.IsValid() && WeakChat.IsValid()) {
         WeakChat->HandleReceived(Object, bCharacterSpace);
       }
-    },
-    TEXT("/"),
-    ESIOThreadOverrideOption::USE_GAME_THREAD
+    }
   );
 }
 

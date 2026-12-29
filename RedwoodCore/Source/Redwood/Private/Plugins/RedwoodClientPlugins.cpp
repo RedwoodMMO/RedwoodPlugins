@@ -104,20 +104,20 @@ void URedwoodClientPlugins::StopListening(FDelegateHandle Handle) {
   }
 }
 
-void URedwoodClientPlugins::BindEvents(
-  const TSharedPtr<FSocketIONative> &Socket, ERedwoodPluginHost Host
-) {
+void URedwoodClientPlugins::BindEvents(ERedwoodPluginHost Host) {
+  if (!Client.IsValid()) {
+    return;
+  }
   TWeakObjectPtr<URedwoodClientPlugins> WeakThis(this);
-  Socket->OnEvent(
+  Client->ListenTo(
+    Host == ERedwoodPluginHost::Realm ? ERedwoodConnection::Realm
+                                      : ERedwoodConnection::Director,
     TEXT("plugin:event"),
-    [WeakThis,
-     Host](const FString &Event, const TSharedPtr<FJsonValue> &Message) {
+    [WeakThis, Host](const TSharedPtr<FJsonValue> &Message) {
       if (URedwoodClientPlugins *This = WeakThis.Get()) {
         This->HandleEvent(Message, Host);
       }
-    },
-    TEXT("/"),
-    ESIOThreadOverrideOption::USE_GAME_THREAD
+    }
   );
 }
 

@@ -366,3 +366,52 @@ bool FReconnectLeaveRealmTest::RunTest(const FString &) {
   End(Test);
   return true;
 }
+
+// An event that waits for the game thread isn't handled after leaving.
+FAULT_TEST(FReconnectLateEventTest, "Reconnect.LateEvent");
+bool FReconnectLateEventTest::RunTest(const FString &) {
+  const TSharedRef<FFaultTest> Test = Begin(this, true, true);
+  const auto SendEvent = [](FFaultTest &T) {
+    const TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
+    Data->SetStringField(TEXT("plugin"), TEXT("test"));
+    Data->SetStringField(TEXT("event"), TEXT("late"));
+    T.Send(TEXT("realm"), TEXT("plugin:event"), Data);
+  };
+  Step(
+    Test,
+    TEXT("receive an event"),
+    5,
+    [SendEvent](FFaultTest &T) {
+      TSharedRef<FFaultTest> This = T.AsShared();
+      T.Redwood->GetPlugins()->Listen(
+        TEXT("test"),
+        TEXT("late"),
+        FRedwoodPluginEventDelegate::CreateLambda(
+          [This](const TSharedPtr<FJsonValue> &, ERedwoodPluginHost) {
+            This->AddAnswer(FString());
+          }
+        )
+      );
+      SendEvent(T);
+    },
+    Succeeded
+  );
+  Step(
+    Test,
+    TEXT("leave before the game thread handles the next one"),
+    5,
+    [SendEvent](FFaultTest &T) {
+      SendEvent(T);
+      // It arrives on the network thread meanwhile
+      FPlatformProcess::Sleep(1);
+      T.Redwood->LeaveRealm();
+    },
+    [Start = 0.0](FFaultTest &T) mutable {
+      Start = Start == 0 ? FPlatformTime::Seconds() : Start;
+      T.Test->TestEqual(TEXT("No event"), T.Answers.Num(), 0);
+      return FPlatformTime::Seconds() - Start > 1;
+    }
+  );
+  End(Test);
+  return true;
+}
