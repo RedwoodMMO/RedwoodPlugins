@@ -135,6 +135,12 @@ void URedwoodAbilitySystemComponent::BeginPlay() {
 bool URedwoodAbilitySystemComponent::AddPersistedData(
   TSharedPtr<FJsonObject> JsonObject, bool bForce
 ) {
+  if (!bPersistedDataLoaded) {
+    // A player who leaves before ReinitializeASC was called would replace their
+    // saved abilities with the defaults.
+    bForce = false;
+  }
+
   UWorld *World = GetWorld();
 
   if (!IsValid(World)) {
@@ -204,6 +210,10 @@ void URedwoodAbilitySystemComponent::RedwoodPlayerStateCharacterUpdatedRun() {
     : nullptr;
 
   if (IsValid(PlayerStateComponent)) {
+    if (!PlayerStateComponent->RedwoodCharacter.Id.IsEmpty()) {
+      bPersistedDataLoaded = true;
+    }
+
     FRedwoodCharacterBackend RedwoodCharacterBackend =
       PlayerStateComponent->RedwoodCharacter;
 

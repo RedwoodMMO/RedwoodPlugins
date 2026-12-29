@@ -125,6 +125,9 @@ protected:
   void DeserializeASC(TSharedPtr<FJsonObject> Data);
 
 private:
+  // The character's data was loaded into this ASC
+  bool bPersistedDataLoaded = false;
+
   UFUNCTION()
   void OnControllerChanged(
     APawn *Pawn, AController *OldController, AController *NewController
