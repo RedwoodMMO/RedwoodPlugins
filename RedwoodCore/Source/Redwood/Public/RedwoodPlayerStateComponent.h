@@ -56,6 +56,7 @@ public:
   }
 
   //~ Begin UActorComponent Interface
+  virtual void BeginPlay() override;
   virtual void TickComponent(
     float DeltaTime,
     enum ELevelTick TickType,
@@ -165,9 +166,23 @@ public:
   // The last save failed, so the next one has everything.
   bool bSaveEverything = false;
 
+  // What a pawn had to save when it or the player's controller was being
+  // destroyed. The engine removes the pawn of a player who leaves before the
+  // game mode's logout, so the last save takes the pawn's part from here. It
+  // only counts in the frame it was made: a player who leaves later had a pawn
+  // that died, and newer data than that. NOT AVAILABLE ON CLIENTS
+  TSharedPtr<FJsonObject> LastPawnSave;
+  uint64 LastPawnSaveFrame = 0;
+
+  // The player is leaving, so this is their last save.
+  bool bLeaving = false;
+
 private:
   UFUNCTION()
   void OnRep_PartyId();
+
+  UFUNCTION()
+  void HandlePawnSet(APlayerState *Player, APawn *NewPawn, APawn *OldPawn);
 
   TWeakObjectPtr<APlayerState> OwnerPlayerState = nullptr;
 

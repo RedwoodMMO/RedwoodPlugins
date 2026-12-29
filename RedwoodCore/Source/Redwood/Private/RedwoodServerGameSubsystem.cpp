@@ -1381,14 +1381,18 @@ void URedwoodServerGameSubsystem::KickLostCharacter(
 }
 
 void URedwoodServerGameSubsystem::HandlePlayerLeft(APlayerState *PlayerState) {
+  URedwoodPlayerStateComponent *Component = IsValid(PlayerState)
+    ? PlayerState->FindComponentByClass<URedwoodPlayerStateComponent>()
+    : nullptr;
+  if (IsValid(Component)) {
+    Component->bLeaving = true;
+  }
+
   if (!URedwoodCommonGameSubsystem::ShouldUseBackend(GetWorld())) {
     FlushPlayerCharacterData({PlayerState}, true);
     return;
   }
 
-  const URedwoodPlayerStateComponent *Component = IsValid(PlayerState)
-    ? PlayerState->FindComponentByClass<URedwoodPlayerStateComponent>()
-    : nullptr;
   if (!IsValid(Component) || Component->RedwoodCharacter.Id.IsEmpty()) {
     // They never got their character.
     return;
@@ -1541,6 +1545,50 @@ TSharedPtr<FJsonObject>
 URedwoodServerGameSubsystem::CreatePlayerCharacterDataObject(
   APlayerState *PlayerState, bool bForce
 ) {
+  return CreateCharacterDataObject(PlayerState, bForce, nullptr);
+}
+
+TSharedPtr<FJsonObject> URedwoodServerGameSubsystem::CreateLastPawnSave(
+  APlayerState *PlayerState, APawn *Pawn
+) {
+  URedwoodPlayerStateComponent *PlayerStateComponent = IsValid(PlayerState)
+    ? PlayerState->FindComponentByClass<URedwoodPlayerStateComponent>()
+    : nullptr;
+  if (
+    !IsValid(PlayerStateComponent) ||
+    PlayerStateComponent->RedwoodCharacter.Id.IsEmpty() || !IsValid(Pawn)
+  ) {
+    return nullptr;
+  }
+
+  // A player can leave, or be kicked, while the pawn is loading the character.
+  TArray<URedwoodCharacterComponent *> CharacterComponents;
+  Pawn->GetComponents<URedwoodCharacterComponent>(CharacterComponents);
+  for (const URedwoodCharacterComponent *CharacterComponent :
+       CharacterComponents) {
+    if (
+      !CharacterComponent->IsCharacterLoaded() ||
+      CharacterComponent->RedwoodCharacterId !=
+        PlayerStateComponent->RedwoodCharacter.Id
+    ) {
+      return nullptr;
+    }
+  }
+
+  // Creating a save also updates the player state's copy of the character.
+  // Nobody knows yet if the player is leaving or if their pawn died. The next
+  // pawn would load that copy, so it must stay as it was.
+  const FRedwoodCharacterBackend Character =
+    PlayerStateComponent->RedwoodCharacter;
+  TSharedPtr<FJsonObject> Save =
+    CreateCharacterDataObject(PlayerState, true, Pawn);
+  PlayerStateComponent->RedwoodCharacter = Character;
+  return Save;
+}
+
+TSharedPtr<FJsonObject> URedwoodServerGameSubsystem::CreateCharacterDataObject(
+  APlayerState *PlayerState, bool bForce, APawn *OnlyPawn
+) {
   UWorld *World = GetWorld();
   if (!IsValid(World)) {
     UE_LOG(
@@ -1558,20 +1606,53 @@ URedwoodServerGameSubsystem::CreatePlayerCharacterDataObject(
 
   if (IsValid(PlayerStateComponent)) {
     TArray<URedwoodCharacterComponent *> CharacterComponents;
-    PlayerState->GetComponents<URedwoodCharacterComponent>(CharacterComponents);
+    if (!OnlyPawn) {
+      PlayerState->GetComponents<URedwoodCharacterComponent>(CharacterComponents
+      );
+    }
 
-    APawn *Pawn = PlayerState->GetPawn();
+    APawn *Pawn = OnlyPawn ? OnlyPawn : PlayerState->GetPawn();
     if (Pawn) {
       TArray<URedwoodCharacterComponent *> PawnCharacterComponents;
       Pawn->GetComponents<URedwoodCharacterComponent>(PawnCharacterComponents);
       CharacterComponents.Append(PawnCharacterComponents);
     }
 
+    if (bForce) {
+      for (const URedwoodCharacterComponent *CharacterComponent :
+           CharacterComponents) {
+        if (
+          !CharacterComponent->RedwoodCharacterId.IsEmpty() &&
+          !CharacterComponent->IsCharacterLoaded()
+        ) {
+          // Would replace what is saved with the defaults
+          UE_LOG(
+            LogRedwood,
+            Error,
+            TEXT("Not saving character %s, because it couldn't be loaded"),
+            *PlayerStateComponent->RedwoodCharacter.Id
+          );
+          return nullptr;
+        }
+      }
+    }
+
+    // Only the last save uses it. See URedwoodPlayerStateComponent.
+    TSharedPtr<FJsonObject> LastPawnSave;
+    if (!OnlyPawn && PlayerStateComponent->bLeaving) {
+      if (PlayerStateComponent->LastPawnSaveFrame == GFrameCounter) {
+        LastPawnSave = PlayerStateComponent->LastPawnSave;
+      }
+      PlayerStateComponent->LastPawnSave.Reset();
+    }
+
     TArray<TScriptInterface<IRedwoodPersistenceComponentInterface>>
       PersistenceComponents;
 
     TArray<UActorComponent *> AllComponents;
-    PlayerState->GetComponents<UActorComponent>(AllComponents);
+    if (!OnlyPawn) {
+      PlayerState->GetComponents<UActorComponent>(AllComponents);
+    }
     if (Pawn) {
       TArray<UActorComponent *> PawnComponents;
       Pawn->GetComponents<UActorComponent>(PawnComponents);
@@ -1620,7 +1701,8 @@ URedwoodServerGameSubsystem::CreatePlayerCharacterDataObject(
     // Character op outcomes are settled in the same transaction as this
     // save's columns, so the ops' effects and acknowledgements commit
     // together (or neither does, and the outcomes are sent again).
-    if (bUseBackend && PlayerStateComponent->PendingOpOutcomes.Num() > 0) {
+    if (bUseBackend && !OnlyPawn &&
+        PlayerStateComponent->PendingOpOutcomes.Num() > 0) {
       TArray<TSharedPtr<FJsonValue>> OpsArray;
       for (const TSharedPtr<FJsonObject> &Outcome :
            PlayerStateComponent->PendingOpOutcomes) {
@@ -1676,10 +1758,22 @@ URedwoodServerGameSubsystem::CreatePlayerCharacterDataObject(
       }
     }
 
+    const auto AddLastPawnSave = [&]() {
+      if (LastPawnSave.IsValid()) {
+        for (const auto &Field : LastPawnSave->Values) {
+          CharacterObject->SetField(FString(*Field.Key), Field.Value);
+        }
+        bIsDirty = true;
+      }
+    };
+
     // If the PlayerStateComponent's dirty flag is set, use that data
     // instead of the character component and broadcast the data changed
     // so character components will sync with the new data
-    if (PlayerStateComponent->IsCharacterDataDirty()) {
+    if (!OnlyPawn && PlayerStateComponent->IsCharacterDataDirty()) {
+      // First, because the player state's data wins, as it does with a pawn
+      AddLastPawnSave();
+
       if (
         PlayerStateComponent->RedwoodCharacter.CharacterCreatorData != nullptr &&
         PlayerStateComponent->RedwoodCharacter.CharacterCreatorData->IsValid()
@@ -1941,6 +2035,8 @@ URedwoodServerGameSubsystem::CreatePlayerCharacterDataObject(
 
         CharacterComponent->ClearDirtyFlags();
       }
+
+      AddLastPawnSave();
     }
 
     for (TScriptInterface<IRedwoodPersistenceComponentInterface>

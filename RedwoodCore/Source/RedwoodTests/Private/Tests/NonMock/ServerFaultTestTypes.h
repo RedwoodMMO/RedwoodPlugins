@@ -7,8 +7,10 @@
 #include "GameFramework/GameModeBase.h"
 #include "GameFramework/GameSession.h"
 #include "GameFramework/GameStateBase.h"
+#include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerState.h"
 
+#include "RedwoodCharacterComponent.h"
 #include "RedwoodGameModeComponent.h"
 #include "RedwoodPersistenceComponentInterface.h"
 #include "RedwoodPlayerStateComponent.h"
@@ -32,6 +34,7 @@ class UServerTestPersistence : public UActorComponent,
 
 public:
   bool bDirty = false;
+  FString Section = TEXT("progress");
 
   virtual bool AddPersistedData(TSharedPtr<FJsonObject> JsonObject, bool bForce)
     override {
@@ -41,7 +44,7 @@ public:
     bDirty = false;
     const TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
     Data->SetStringField(TEXT("text"), TEXT("custom"));
-    JsonObject->SetObjectField(TEXT("progress"), Data);
+    JsonObject->SetObjectField(Section, Data);
     return true;
   }
 };
@@ -64,6 +67,43 @@ public:
 
   UPROPERTY()
   UServerTestPersistence *Persistence;
+};
+
+USTRUCT()
+struct FServerTestMetadata {
+  GENERATED_BODY()
+
+  UPROPERTY()
+  int32 SchemaVersion = 0;
+
+  UPROPERTY()
+  FString Text;
+};
+
+// Keeps the character's data itself, as most games do.
+UCLASS()
+class AServerTestPawn : public APawn {
+  GENERATED_BODY()
+
+public:
+  AServerTestPawn(const FObjectInitializer &ObjectInitializer) :
+    Super(ObjectInitializer) {
+    RootComponent = CreateDefaultSubobject<USceneComponent>(TEXT("Root"));
+    Redwood =
+      CreateDefaultSubobject<URedwoodCharacterComponent>(TEXT("Redwood"));
+    Persistence =
+      CreateDefaultSubobject<UServerTestPersistence>(TEXT("Persistence"));
+    Persistence->Section = TEXT("abilitySystem");
+  }
+
+  UPROPERTY()
+  URedwoodCharacterComponent *Redwood;
+
+  UPROPERTY()
+  UServerTestPersistence *Persistence;
+
+  UPROPERTY()
+  FServerTestMetadata Metadata;
 };
 
 UCLASS()

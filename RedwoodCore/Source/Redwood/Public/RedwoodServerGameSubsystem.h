@@ -150,6 +150,12 @@ public:
   TSharedPtr<FJsonObject> CreatePlayerCharacterDataObject(
     APlayerState *PlayerState, bool bForce
   );
+  // What the last save needs from a pawn that is about to be gone: its
+  // position, and everything its components save. Null when there is nothing to
+  // save, or when the pawn hasn't loaded the character.
+  TSharedPtr<FJsonObject> CreateLastPawnSave(
+    APlayerState *PlayerState, APawn *Pawn
+  );
   // Marks a character's columns dirty again after a save the backend
   // didn't accept, so the next flush sends them.
   static void MarkCharacterSaveForRetry(APlayerState *PlayerState);
@@ -399,6 +405,11 @@ private:
   FTimerHandle DeparturesTimer;
   void SendDepartures();
   void SendDeparture(int32 Id);
+
+  // With `OnlyPawn`, only what that pawn has, without the player state's part
+  TSharedPtr<FJsonObject> CreateCharacterDataObject(
+    APlayerState *PlayerState, bool bForce, APawn *OnlyPawn
+  );
 
   void EmitPersistentItemsRequest(
     const FString &EventName,

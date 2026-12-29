@@ -616,6 +616,117 @@ namespace RedwoodServerTest {
     return true;
   }
 
+  // The last save has what the pawn had, although the pawn is gone by then.
+  // `Before` runs in the same frame as the leave.
+  static void TestLeaveWithPawn(FAutomationTestBase *InTest, FStart Before) {
+    const TSharedRef<FServerTest> Test = Run(InTest, true);
+    Step(
+      Test,
+      TEXT("play"),
+      5,
+      [](FServerTest &T) {
+        T.Player->Possess(T.World->SpawnActor<AServerTestPawn>());
+      },
+      [](FServerTest &T) { return T.Player->GetPawn() != nullptr; }
+    );
+    StepStats(
+      Test,
+      TEXT("save and leave"),
+      5,
+      [Before](FServerTest &T) {
+        T.Reset();
+        AServerTestPawn *Pawn = CastChecked<AServerTestPawn>(T.Player->GetPawn());
+        Pawn->SetActorLocation(FVector(100, 200, 300));
+        Pawn->Metadata.Text = TEXT("pawn");
+        Pawn->Redwood->MarkMetadataDirty();
+        Pawn->Persistence->bDirty = true;
+        Before(T);
+        T.Leave();
+      },
+      [](FServerTest &T) { return T.SavedBeforeLeft(); }
+    );
+    StepStats(Test, TEXT("save the pawn"), 1, nullptr, [](FServerTest &T) {
+      T.Test->TestEqual(
+        TEXT("Data"), T.SavedText(TEXT("metadata")), TEXT("pawn")
+      );
+      T.Test->TestEqual(
+        TEXT("The game's own data"),
+        T.SavedText(TEXT("abilitySystem")),
+        TEXT("custom")
+      );
+      const TSharedPtr<FJsonObject> *Location = nullptr;
+      if (T.Test->TestTrue(
+            TEXT("Has a position"),
+            T.Saved()->TryGetObjectField(TEXT("lastLocation"), Location)
+          )) {
+        T.Test->TestEqual(
+          TEXT("X"),
+          (*Location)
+            ->GetObjectField(TEXT("transform"))
+            ->GetObjectField(TEXT("location"))
+            ->GetNumberField(TEXT("x")),
+          100.0
+        );
+      }
+      return true;
+    });
+    End(Test);
+  }
+
+  SERVER_TEST(FServerLeavePawnTest, "Leave.Pawn");
+  bool FServerLeavePawnTest::RunTest(const FString &) {
+    TestLeaveWithPawn(this, [](FServerTest &) {});
+    return true;
+  }
+
+  // The engine destroys the pawn of a kicked player before the controller.
+  SERVER_TEST(FServerLeaveKickedTest, "Leave.Kicked");
+  bool FServerLeaveKickedTest::RunTest(const FString &) {
+    TestLeaveWithPawn(this, [](FServerTest &T) {
+      T.Player->GetPawn()->Destroy();
+    });
+    return true;
+  }
+
+  // A pawn that died earlier has no part in the last save.
+  SERVER_TEST(FServerLeaveDeadTest, "Leave.Dead");
+  bool FServerLeaveDeadTest::RunTest(const FString &) {
+    const TSharedRef<FServerTest> Test = Run(this, true);
+    Step(
+      Test,
+      TEXT("die"),
+      5,
+      [](FServerTest &T) {
+        T.Player->Possess(T.World->SpawnActor<AServerTestPawn>());
+        T.Player->GetPawn()->Destroy();
+      },
+      [](FServerTest &T) { return T.Player->GetPawn() == nullptr; }
+    );
+    WaitFor(Test, 1);
+    StepStats(
+      Test,
+      TEXT("save and leave"),
+      5,
+      [](FServerTest &T) {
+        T.Reset();
+        T.Change(TEXT("newer"));
+        T.Leave();
+      },
+      [](FServerTest &T) { return T.SavedBeforeLeft(); }
+    );
+    StepStats(Test, TEXT("save without it"), 1, nullptr, [](FServerTest &T) {
+      T.Test->TestEqual(
+        TEXT("Data"), T.SavedText(TEXT("metadata")), TEXT("newer")
+      );
+      T.Test->TestFalse(
+        TEXT("Has a position"), T.Saved()->HasField(TEXT("lastLocation"))
+      );
+      return true;
+    });
+    End(Test);
+    return true;
+  }
+
   // The game starts although loading it fails at first, and then it saves.
   static void TestLoad(FAutomationTestBase *InTest, FStart Start) {
     const TSharedRef<FServerTest> Test = Connect(InTest);

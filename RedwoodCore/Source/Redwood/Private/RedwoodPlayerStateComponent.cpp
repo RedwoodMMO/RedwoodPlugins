@@ -5,7 +5,9 @@
 #include "RedwoodServerGameSubsystem.h"
 #include "RedwoodZoneSpawn.h"
 
+#include "GameFramework/Controller.h"
 #include "GameFramework/GameStateBase.h"
+#include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerState.h"
 #include "Kismet/GameplayStatics.h"
 #include "Net/OnlineEngineInterface.h"
@@ -44,6 +46,48 @@ void URedwoodPlayerStateComponent::GetLifetimeReplicatedProps(
   Super::GetLifetimeReplicatedProps(OutLifetimeProps);
 
   DOREPLIFETIME(URedwoodPlayerStateComponent, PartyId);
+}
+
+void URedwoodPlayerStateComponent::BeginPlay() {
+  Super::BeginPlay();
+
+  APlayerState *PlayerState = Cast<APlayerState>(GetOwner());
+  if (IsValid(PlayerState) && PlayerState->HasAuthority()) {
+    PlayerState->OnPawnSet.AddUniqueDynamic(
+      this, &URedwoodPlayerStateComponent::HandlePawnSet
+    );
+  }
+}
+
+void URedwoodPlayerStateComponent::HandlePawnSet(
+  APlayerState *Player, APawn *NewPawn, APawn *OldPawn
+) {
+  LastPawnSave.Reset();
+
+  UWorld *World = GetWorld();
+  if (!IsValid(World) || !IsValid(OldPawn) || NewPawn != nullptr) {
+    return;
+  }
+
+  // The engine tells us before it takes the controller from the pawn. A kick
+  // destroys the pawn first, and a lost connection destroys the controller
+  // first. A pawn that is only swapped (a vehicle, for example) is neither.
+  AController *Controller = OldPawn->GetController();
+  if (
+    !OldPawn->IsActorBeingDestroyed() &&
+    !(IsValid(Controller) && Controller->IsActorBeingDestroyed())
+  ) {
+    return;
+  }
+
+  UGameInstance *GameInstance = World->GetGameInstance();
+  URedwoodServerGameSubsystem *ServerSubsystem = IsValid(GameInstance)
+    ? GameInstance->GetSubsystem<URedwoodServerGameSubsystem>()
+    : nullptr;
+  if (IsValid(ServerSubsystem)) {
+    LastPawnSave = ServerSubsystem->CreateLastPawnSave(Player, OldPawn);
+    LastPawnSaveFrame = GFrameCounter;
+  }
 }
 
 void URedwoodPlayerStateComponent::TickComponent(
