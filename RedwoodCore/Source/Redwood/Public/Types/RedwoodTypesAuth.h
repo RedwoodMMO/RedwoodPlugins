@@ -11,7 +11,21 @@ enum class ERedwoodAuthUpdateType : uint8 {
   Success,
   MustVerifyAccount,
   Error,
-  Unknown
+  Unknown,
+  // Only for logins with a URL mode that provides the URL. The message is the
+  // URL where the player approves the login, and another update follows with
+  // the result.
+  AuthorizationUrl
+};
+
+// What happens with the URL where the player approves an OAuth login
+UENUM(BlueprintType)
+enum class ERedwoodOAuthUrlMode : uint8 {
+  // Open it in the browser of this device
+  OpenBrowser,
+  // Only give it to the game, for example to show it as a QR code
+  ProvideUrl,
+  OpenBrowserAndProvideUrl
 };
 
 USTRUCT(BlueprintType)

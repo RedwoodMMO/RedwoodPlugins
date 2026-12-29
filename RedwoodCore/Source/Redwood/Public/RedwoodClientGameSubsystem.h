@@ -95,8 +95,16 @@ public:
     FRedwoodAuthUpdateDelegate OnUpdate
   );
 
-  void LoginWithDiscord(bool bRememberMe, FRedwoodAuthUpdateDelegate OnUpdate);
-  void LoginWithTwitch(bool bRememberMe, FRedwoodAuthUpdateDelegate OnUpdate);
+  void LoginWithDiscord(
+    bool bRememberMe,
+    FRedwoodAuthUpdateDelegate OnUpdate,
+    ERedwoodOAuthUrlMode UrlMode = ERedwoodOAuthUrlMode::OpenBrowser
+  );
+  void LoginWithTwitch(
+    bool bRememberMe,
+    FRedwoodAuthUpdateDelegate OnUpdate,
+    ERedwoodOAuthUrlMode UrlMode = ERedwoodOAuthUrlMode::OpenBrowser
+  );
 
   // The logins of the player. Linking has to be enabled in the backend.
   void ListPlayerAuths(FRedwoodListPlayerAuthsOutputDelegate OnOutput);

@@ -202,10 +202,12 @@ void URedwoodClientGameSubsystem::Login(
 }
 
 void URedwoodClientGameSubsystem::LoginWithDiscord(
-  bool bRememberMe, FRedwoodAuthUpdateDelegate OnUpdate
+  bool bRememberMe,
+  FRedwoodAuthUpdateDelegate OnUpdate,
+  ERedwoodOAuthUrlMode UrlMode
 ) {
   if (URedwoodCommonGameSubsystem::ShouldUseBackend(GetWorld())) {
-    ClientInterface->LoginWithDiscord(bRememberMe, OnUpdate);
+    ClientInterface->LoginWithDiscord(bRememberMe, OnUpdate, UrlMode);
   } else {
     FRedwoodAuthUpdate Output;
     Output.Type = ERedwoodAuthUpdateType::Success;
@@ -214,10 +216,12 @@ void URedwoodClientGameSubsystem::LoginWithDiscord(
 }
 
 void URedwoodClientGameSubsystem::LoginWithTwitch(
-  bool bRememberMe, FRedwoodAuthUpdateDelegate OnUpdate
+  bool bRememberMe,
+  FRedwoodAuthUpdateDelegate OnUpdate,
+  ERedwoodOAuthUrlMode UrlMode
 ) {
   if (URedwoodCommonGameSubsystem::ShouldUseBackend(GetWorld())) {
-    ClientInterface->LoginWithTwitch(bRememberMe, OnUpdate);
+    ClientInterface->LoginWithTwitch(bRememberMe, OnUpdate, UrlMode);
   } else {
     FRedwoodAuthUpdate Output;
     Output.Type = ERedwoodAuthUpdateType::Success;

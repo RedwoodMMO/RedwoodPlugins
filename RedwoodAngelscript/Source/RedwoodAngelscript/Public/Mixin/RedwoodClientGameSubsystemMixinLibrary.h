@@ -92,11 +92,13 @@ public:
   static void LoginWithDiscord(
     URedwoodClientGameSubsystem *Subsystem,
     bool bRememberMe,
-    const FRedwoodAuthUpdateDynamicCallback &OnUpdate
+    const FRedwoodAuthUpdateDynamicCallback &OnUpdate,
+    ERedwoodOAuthUrlMode UrlMode = ERedwoodOAuthUrlMode::OpenBrowser
   ) {
     Subsystem->LoginWithDiscord(
       bRememberMe,
-      RW_FWD(FRedwoodAuthUpdateDelegate, FRedwoodAuthUpdate, OnUpdate)
+      RW_FWD(FRedwoodAuthUpdateDelegate, FRedwoodAuthUpdate, OnUpdate),
+      UrlMode
     );
   }
 
@@ -104,11 +106,13 @@ public:
   static void LoginWithTwitch(
     URedwoodClientGameSubsystem *Subsystem,
     bool bRememberMe,
-    const FRedwoodAuthUpdateDynamicCallback &OnUpdate
+    const FRedwoodAuthUpdateDynamicCallback &OnUpdate,
+    ERedwoodOAuthUrlMode UrlMode = ERedwoodOAuthUrlMode::OpenBrowser
   ) {
     Subsystem->LoginWithTwitch(
       bRememberMe,
-      RW_FWD(FRedwoodAuthUpdateDelegate, FRedwoodAuthUpdate, OnUpdate)
+      RW_FWD(FRedwoodAuthUpdateDelegate, FRedwoodAuthUpdate, OnUpdate),
+      UrlMode
     );
   }
 

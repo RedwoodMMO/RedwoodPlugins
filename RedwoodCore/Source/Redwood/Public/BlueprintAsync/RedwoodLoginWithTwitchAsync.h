@@ -28,9 +28,12 @@ public:
   static URedwoodLoginWithTwitchAsync *LoginWithTwitch(
     URedwoodClientGameSubsystem *Target,
     UObject *WorldContextObject,
-    bool bRememberMe
+    bool bRememberMe,
+    ERedwoodOAuthUrlMode UrlMode = ERedwoodOAuthUrlMode::OpenBrowser
   );
 
+  // Called twice when the URL mode provides the URL: with the URL, and with the
+  // result.
   UPROPERTY(BlueprintAssignable)
   FRedwoodAuthUpdateDynamicDelegate OnUpdate;
 
@@ -38,4 +41,6 @@ public:
   URedwoodClientGameSubsystem *Target;
 
   bool bRememberMe;
+
+  ERedwoodOAuthUrlMode UrlMode;
 };
