@@ -225,6 +225,69 @@ void URedwoodClientGameSubsystem::LoginWithTwitch(
   }
 }
 
+void URedwoodClientGameSubsystem::ListPlayerAuths(
+  FRedwoodListPlayerAuthsOutputDelegate OnOutput
+) {
+  if (URedwoodCommonGameSubsystem::ShouldUseBackend(GetWorld())) {
+    ClientInterface->ListPlayerAuths(OnOutput);
+  } else {
+    FRedwoodListPlayerAuthsOutput Output;
+    Output.Error = TEXT("Cannot list logins without using a backend");
+    OnOutput.ExecuteIfBound(Output);
+  }
+}
+
+void URedwoodClientGameSubsystem::LinkPlayerAuth(
+  const FString &Provider,
+  const FString &Username,
+  const FString &Secret,
+  FRedwoodListPlayerAuthsOutputDelegate OnOutput
+) {
+  if (URedwoodCommonGameSubsystem::ShouldUseBackend(GetWorld())) {
+    ClientInterface->LinkPlayerAuth(Provider, Username, Secret, OnOutput);
+  } else {
+    FRedwoodListPlayerAuthsOutput Output;
+    Output.Error = TEXT("Cannot link logins without using a backend");
+    OnOutput.ExecuteIfBound(Output);
+  }
+}
+
+void URedwoodClientGameSubsystem::LinkPlayerAuthWithDiscord(
+  FRedwoodListPlayerAuthsOutputDelegate OnOutput
+) {
+  if (URedwoodCommonGameSubsystem::ShouldUseBackend(GetWorld())) {
+    ClientInterface->LinkPlayerAuthWithDiscord(OnOutput);
+  } else {
+    FRedwoodListPlayerAuthsOutput Output;
+    Output.Error = TEXT("Cannot link logins without using a backend");
+    OnOutput.ExecuteIfBound(Output);
+  }
+}
+
+void URedwoodClientGameSubsystem::LinkPlayerAuthWithTwitch(
+  FRedwoodListPlayerAuthsOutputDelegate OnOutput
+) {
+  if (URedwoodCommonGameSubsystem::ShouldUseBackend(GetWorld())) {
+    ClientInterface->LinkPlayerAuthWithTwitch(OnOutput);
+  } else {
+    FRedwoodListPlayerAuthsOutput Output;
+    Output.Error = TEXT("Cannot link logins without using a backend");
+    OnOutput.ExecuteIfBound(Output);
+  }
+}
+
+void URedwoodClientGameSubsystem::UnlinkPlayerAuth(
+  const FString &Provider, FRedwoodListPlayerAuthsOutputDelegate OnOutput
+) {
+  if (URedwoodCommonGameSubsystem::ShouldUseBackend(GetWorld())) {
+    ClientInterface->UnlinkPlayerAuth(Provider, OnOutput);
+  } else {
+    FRedwoodListPlayerAuthsOutput Output;
+    Output.Error = TEXT("Cannot unlink logins without using a backend");
+    OnOutput.ExecuteIfBound(Output);
+  }
+}
+
 FString URedwoodClientGameSubsystem::GetNickname() {
   if (URedwoodCommonGameSubsystem::ShouldUseBackend(GetWorld())) {
     return ClientInterface->GetNickname();

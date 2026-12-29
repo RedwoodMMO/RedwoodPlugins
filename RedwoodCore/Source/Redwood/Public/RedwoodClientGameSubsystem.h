@@ -98,6 +98,33 @@ public:
   void LoginWithDiscord(bool bRememberMe, FRedwoodAuthUpdateDelegate OnUpdate);
   void LoginWithTwitch(bool bRememberMe, FRedwoodAuthUpdateDelegate OnUpdate);
 
+  // The logins of the player. Linking has to be enabled in the backend.
+  void ListPlayerAuths(FRedwoodListPlayerAuthsOutputDelegate OnOutput);
+
+  // Adds a login to the player, with what Login takes for the provider. For
+  // "local", it is a new username and password. Answers with all logins.
+  //
+  // The player has to have logged in with a password or a provider on this
+  // connection. After an automatic login or a reconnect, the error is "Recent
+  // login required": let the player log in again first.
+  void LinkPlayerAuth(
+    const FString &Provider,
+    const FString &Username,
+    const FString &Secret,
+    FRedwoodListPlayerAuthsOutputDelegate OnOutput
+  );
+
+  // Like LinkPlayerAuth, but the player approves it in the browser
+  void LinkPlayerAuthWithDiscord(FRedwoodListPlayerAuthsOutputDelegate OnOutput
+  );
+  void LinkPlayerAuthWithTwitch(FRedwoodListPlayerAuthsOutputDelegate OnOutput);
+
+  // Removes a login, except the last one that the player can use. Needs a
+  // recent login, like LinkPlayerAuth.
+  void UnlinkPlayerAuth(
+    const FString &Provider, FRedwoodListPlayerAuthsOutputDelegate OnOutput
+  );
+
   UFUNCTION(BlueprintPure, Category = "Redwood")
   FString GetNickname();
 
