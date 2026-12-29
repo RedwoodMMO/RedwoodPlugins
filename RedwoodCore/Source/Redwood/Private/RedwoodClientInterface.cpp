@@ -83,18 +83,30 @@ static FRedwoodPlayer ReadPlayer(const FJsonObject &Object) {
   const TSharedPtr<FJsonObject> *OnlineState = nullptr;
   Player.bOnline = Object.TryGetObjectField(TEXT("onlineState"), OnlineState);
   const TSharedPtr<FJsonObject> *Realm = nullptr;
-  Player.bPlaying = Player.bOnline &&
-    (*OnlineState)->TryGetObjectField(TEXT("realm"), Realm);
-  if (Player.bPlaying) {
+  // Set once the player has chosen a character
+  if (
+    Player.bOnline &&
+    (*OnlineState)->TryGetObjectField(TEXT("realm"), Realm)
+  ) {
     Player.OnlineStateRealm.RealmName =
       (*Realm)->GetStringField(TEXT("realmName"));
-    Player.OnlineStateRealm.ProxyId = (*Realm)->GetStringField(TEXT("proxyId"));
-    Player.OnlineStateRealm.ZoneName =
-      (*Realm)->GetStringField(TEXT("zoneName"));
-    Player.OnlineStateRealm.ShardName =
-      (*Realm)->GetStringField(TEXT("shardName"));
     Player.OnlineStateRealm.CharacterId =
       (*Realm)->GetStringField(TEXT("characterId"));
+
+    // Set while the player is on a game server
+    const TSharedPtr<FJsonObject> *Connection = nullptr;
+    Player.bPlaying =
+      (*Realm)->TryGetObjectField(TEXT("connection"), Connection);
+    if (Player.bPlaying) {
+      Player.OnlineStateRealm.ProxyId =
+        (*Connection)->GetStringField(TEXT("proxyId"));
+      Player.OnlineStateRealm.InstanceId =
+        (*Connection)->GetStringField(TEXT("instanceId"));
+      Player.OnlineStateRealm.ZoneName =
+        (*Connection)->GetStringField(TEXT("zoneName"));
+      Player.OnlineStateRealm.ShardName =
+        (*Connection)->GetStringField(TEXT("shardName"));
+    }
   }
   return Player;
 }
