@@ -2,6 +2,7 @@
 
 #include "RedwoodAbilitySystemComponent.h"
 #include "RedwoodCommonGameSubsystem.h"
+#include "RedwoodEffectTiming.h"
 #include "RedwoodGASModule.h"
 #include "RedwoodKeepRemainingTimeGameplayEffectComponent.h"
 #include "RedwoodPlayerStateComponent.h"
@@ -11,6 +12,8 @@
 #include "GameFramework/PlayerState.h"
 #include "GameplayEffect.h"
 #include "GameplayEffectTypes.h"
+#include "Templates/UnrealTemplate.h"
+#include "TimerManager.h"
 
 URedwoodAbilitySystemComponent::URedwoodAbilitySystemComponent(
   const FObjectInitializer &ObjectInitializer
@@ -224,8 +227,17 @@ TSharedPtr<FJsonObject> URedwoodAbilitySystemComponent::SerializeASC() {
 
   TSharedPtr<FJsonObject> JsonObject = MakeShareable(new FJsonObject);
 
-  double CurrentTimestampMs = FDateTime::UtcNow().ToUnixTimestamp() * 1000;
+  // timestampMs only has whole seconds. Older versions compare it with a clock
+  // that also only has whole seconds, so the exact time is a separate field.
+  const FDateTime Now = FDateTime::UtcNow();
+  double CurrentTimestampMs = Now.ToUnixTimestamp() * 1000;
   JsonObject->SetNumberField(TEXT("timestampMs"), CurrentTimestampMs);
+  JsonObject->SetNumberField(
+    TEXT("savedAtMs"),
+    FMath::FloorToDouble(Now.ToUnixTimestampDecimal() * 1000.0)
+  );
+
+  const FTimerManager &TimerManager = World->GetTimerManager();
 
   // -----------
   // --EFFECTS--
@@ -258,6 +270,22 @@ TSharedPtr<FJsonObject> URedwoodAbilitySystemComponent::SerializeASC() {
 
     float Level = ActiveEffect->Spec.GetLevel();
     float TimeLeft = ActiveEffect->GetTimeRemaining(WorldTimeSeconds);
+
+    // The effect's own time left loses precision as the world gets older, which
+    // moves its end relative to its periods. The timer doesn't have this issue,
+    // but it can be outdated if the duration was changed.
+    if (
+      ActiveEffect->GetDuration() > 0 &&
+      TimerManager.TimerExists(ActiveEffect->DurationHandle)
+    ) {
+      const float TimerTimeLeft =
+        TimerManager.GetTimerRemaining(ActiveEffect->DurationHandle);
+
+      if (FMath::IsNearlyEqual(TimerTimeLeft, TimeLeft, 0.25f)) {
+        TimeLeft = TimerTimeLeft;
+      }
+    }
+
     int32 StackCount = ActiveEffect->Spec.GetStackCount();
 
     TSharedPtr<FJsonObject> EffectObject = MakeShareable(new FJsonObject);
@@ -265,6 +293,16 @@ TSharedPtr<FJsonObject> URedwoodAbilitySystemComponent::SerializeASC() {
     EffectObject->SetNumberField(TEXT("level"), Level);
     EffectObject->SetNumberField(TEXT("timeLeft"), TimeLeft);
     EffectObject->SetNumberField(TEXT("stackCount"), StackCount);
+
+    if (
+      ActiveEffect->GetPeriod() > 0 &&
+      TimerManager.TimerExists(ActiveEffect->PeriodHandle)
+    ) {
+      EffectObject->SetNumberField(
+        TEXT("periodTimeLeft"),
+        TimerManager.GetTimerRemaining(ActiveEffect->PeriodHandle)
+      );
+    }
 
     // SetByCaller magnitudes (Data.Damage, Data.Healing, etc.)
     if (ActiveEffect->Spec.SetByCallerTagMagnitudes.Num() > 0)
@@ -427,7 +465,16 @@ void URedwoodAbilitySystemComponent::DeserializeASC(TSharedPtr<FJsonObject> Data
   }
 
   double TimestampMs = Data->GetNumberField(TEXT("timestampMs"));
-  double CurrentTimestampMs = FDateTime::UtcNow().ToUnixTimestamp() * 1000;
+  const FDateTime Now = FDateTime::UtcNow();
+  double CurrentTimestampMs = Now.ToUnixTimestamp() * 1000;
+
+  // Not in data saved by older versions
+  double SavedAtMs = 0;
+  if (Data->TryGetNumberField(TEXT("savedAtMs"), SavedAtMs)) {
+    TimestampMs = SavedAtMs;
+    CurrentTimestampMs = Now.ToUnixTimestampDecimal() * 1000.0;
+  }
+
   double TimeSinceSaveSec = (CurrentTimestampMs - TimestampMs) / 1000.0;
 
   TMap<FActiveGameplayEffectHandle, int32> EffectsToExecutePeriods;
@@ -439,8 +486,10 @@ void URedwoodAbilitySystemComponent::DeserializeASC(TSharedPtr<FJsonObject> Data
         FString ClassName = EffectObject->GetStringField(TEXT("class"));
         float Level = EffectObject->GetNumberField(TEXT("level"));
         float TimeLeft = EffectObject->GetNumberField(TEXT("timeLeft"));
-        int32 StackCount = 0;
+        int32 StackCount = 1;
         EffectObject->TryGetNumberField(TEXT("stackCount"), StackCount);
+        double PeriodTimeLeft = 0;
+        EffectObject->TryGetNumberField(TEXT("periodTimeLeft"), PeriodTimeLeft);
 
         TSubclassOf<UGameplayEffect> EffectClass =
           LoadClass<UGameplayEffect>(nullptr, *ClassName);
@@ -457,8 +506,6 @@ void URedwoodAbilitySystemComponent::DeserializeASC(TSharedPtr<FJsonObject> Data
           Effect->FindComponent(
             URedwoodSkipOfflinePeriodsGameplayEffectComponent::StaticClass()
           ) != nullptr;
-
-        Effect->bExecutePeriodicEffectOnApplication = false;
 
         FGameplayEffectContext *EffectContext =
           UAbilitySystemGlobals::Get().AllocGameplayEffectContext();
@@ -497,10 +544,24 @@ void URedwoodAbilitySystemComponent::DeserializeASC(TSharedPtr<FJsonObject> Data
 
         FPredictionKey FakePredictionKey;
         bool bFoundExistingStackableGE = false;
-        FActiveGameplayEffect *ActiveGameplayEffect =
-          ActiveGameplayEffects.ApplyGameplayEffectSpec(
+        FActiveGameplayEffect *ActiveGameplayEffect = nullptr;
+        {
+          // Applying the effect must not execute it. The engine only reads these
+          // from the class default object, which every other application of this
+          // effect also uses, so they need to be restored right after.
+          TGuardValue<bool> ExecuteOnApplicationGuard(
+            Effect->bExecutePeriodicEffectOnApplication, false
+          );
+          TGuardValue<EGameplayEffectPeriodInhibitionRemovedPolicy>
+            InhibitionPolicyGuard(
+              Effect->PeriodicInhibitionPolicy,
+              EGameplayEffectPeriodInhibitionRemovedPolicy::NeverReset
+            );
+
+          ActiveGameplayEffect = ActiveGameplayEffects.ApplyGameplayEffectSpec(
             EffectSpec, FakePredictionKey, bFoundExistingStackableGE
           );
+        }
 
         if (!ActiveGameplayEffect) {
           UE_LOG(
@@ -520,55 +581,90 @@ void URedwoodAbilitySystemComponent::DeserializeASC(TSharedPtr<FJsonObject> Data
           ActiveGameplayEffect->Handle
         );
 
-        ActiveGameplayEffect->Spec.SetStackCount(StackCount);
+        ActiveGameplayEffect->Spec.SetStackCount(FMath::Max(1, StackCount));
 
-        if (EffectSpec.GetDuration() > 0) {
-          double AdjustedTimeLeft = bShouldPreserveTimeLeft ? TimeLeft
-            : TimeLeft > TimeSinceSaveSec ? TimeLeft - TimeSinceSaveSec
-                                          : 0;
-          float StartTime = TimeLeft < 0 ? World->GetTimeSeconds()
-                                         : World->GetTimeSeconds() +
-              AdjustedTimeLeft - EffectSpec.GetDuration();
+        // Only the applied spec has the final values (e.g. a duration that is set
+        // by the caller)
+        const float Duration = ActiveGameplayEffect->Spec.GetDuration();
+        const float Period = ActiveGameplayEffect->Spec.GetPeriod();
+
+        FRedwoodEffectTiming::FSaved SavedTiming;
+        SavedTiming.Period = Period;
+        SavedTiming.PeriodTimeLeft = PeriodTimeLeft;
+        if (Duration > 0) {
+          // -1 means the effect had no duration when it was saved
+          SavedTiming.TimeLeft =
+            TimeLeft == -1 ? Duration : FMath::Max(0.f, TimeLeft);
+        }
+
+        FRedwoodEffectTiming::FRules TimingRules;
+        TimingRules.bKeepRemainingTime = bShouldPreserveTimeLeft;
+        TimingRules.bSkipOfflinePeriods = bShouldSkipOfflinePeriods;
+        TimingRules.bCatchUpInfiniteEffects = bCatchUpInfiniteEffects;
+        TimingRules.MaxInfiniteCatchUpPeriods = MaxInfiniteCatchUpPeriods;
+
+        const FRedwoodEffectTiming::FLoaded Timing =
+          FRedwoodEffectTiming::Load(SavedTiming, TimingRules, TimeSinceSaveSec);
+
+        FTimerManager &TimerManager = World->GetTimerManager();
+
+        if (Duration > 0) {
+          float StartTime = World->GetTimeSeconds() + Timing.TimeLeft - Duration;
 
           ActiveGameplayEffect->StartWorldTime = StartTime;
           ActiveGameplayEffect->StartServerWorldTime = StartTime;
           ActiveGameplayEffect->CachedStartServerWorldTime = StartTime;
 
-          FTimerManager &TimerManager = World->GetTimerManager();
           FTimerDelegate Delegate = FTimerDelegate::CreateUObject(
             this,
             &URedwoodAbilitySystemComponent::CheckDurationExpired,
             ActiveGameplayEffect->Handle
           );
-          TimerManager.SetTimer(
-            ActiveGameplayEffect->DurationHandle,
-            Delegate,
-            AdjustedTimeLeft,
-            false
-          );
-          if (!ensureMsgf(
-                ActiveGameplayEffect->DurationHandle.IsValid(),
-                TEXT(
-                  "Invalid Duration Handle after attempting to set duration for GE (%s) @ %.2f"
-                ),
-                *ActiveGameplayEffect->GetDebugString(),
-                AdjustedTimeLeft
-              )) {
-            // Force this off next frame
+
+          if (Timing.TimeLeft > 0) {
+            TimerManager.SetTimer(
+              ActiveGameplayEffect->DurationHandle,
+              Delegate,
+              Timing.TimeLeft,
+              false
+            );
+          } else {
+            // Expired while offline, so remove it next frame, after its last
+            // periods were executed below
+            TimerManager.ClearTimer(ActiveGameplayEffect->DurationHandle);
             TimerManager.SetTimerForNextTick(Delegate);
           }
         }
 
-        if (!bShouldSkipOfflinePeriods && EffectSpec.GetPeriod() > 0) {
-          float ActiveTimeSinceSave =
-            TimeLeft > TimeSinceSaveSec ? TimeSinceSaveSec : TimeLeft;
+        if (Period > 0) {
+          TimerManager.SetTimer(
+            ActiveGameplayEffect->PeriodHandle,
+            FTimerDelegate::CreateUObject(
+              this,
+              &URedwoodAbilitySystemComponent::ExecutePeriodicEffect,
+              ActiveGameplayEffect->Handle
+            ),
+            Period,
+            true,
+            Timing.NextPeriodDelay
+          );
 
-          int32 NumPeriodsToExecute =
-            FMath::FloorToInt(ActiveTimeSinceSave / EffectSpec.GetPeriod());
-
-          if (NumPeriodsToExecute > 0) {
+          if (Timing.PeriodsToExecute > 0) {
             EffectsToExecutePeriods.Add(
-              ActiveGameplayEffect->Handle, NumPeriodsToExecute
+              ActiveGameplayEffect->Handle, Timing.PeriodsToExecute
+            );
+          }
+
+          if (Timing.PeriodsDropped > 0) {
+            UE_LOG(
+              LogRedwoodGAS,
+              Warning,
+              TEXT(
+                "URedwoodAbilitySystemComponent::DeserializeASC: Skipped %d offline periods of %s because of MaxInfiniteCatchUpPeriods (%d)"
+              ),
+              Timing.PeriodsDropped,
+              *ClassName,
+              MaxInfiniteCatchUpPeriods
             );
           }
         }
@@ -678,6 +774,11 @@ void URedwoodAbilitySystemComponent::DeserializeASC(TSharedPtr<FJsonObject> Data
     int32 NumPeriodsToExecute = Pair.Value;
 
     for (int32 i = 0; i < NumPeriodsToExecute; i++) {
+      // A period can remove its own effect (e.g. by killing the player)
+      if (!ActiveGameplayEffects.GetActiveGameplayEffect(Handle)) {
+        break;
+      }
+
       ActiveGameplayEffects.ExecutePeriodicGameplayEffect(Handle);
     }
   }
