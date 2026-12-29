@@ -108,6 +108,9 @@ static void ReadPlayers(
   }
 }
 
+// The most ids the backend takes in one request
+static constexpr int32 MaxExternalFriendsPerLookup = 100;
+
 static TArray<FRedwoodRealmContact> ReadContacts(
   const FJsonObject &Answer, const TCHAR *Field
 ) {
@@ -1204,6 +1207,83 @@ void URedwoodClientInterface::ListFriends(
     Payload,
     OnOutput,
     ReadPlayers
+  );
+}
+
+void URedwoodClientInterface::LookupExternalFriends(
+  FString Provider,
+  TArray<FString> ProviderIds,
+  FRedwoodListExternalFriendsOutputDelegate OnOutput
+) {
+  TSet<FString> UniqueIds(ProviderIds);
+  UniqueIds.Remove(FString());
+
+  LookupExternalFriendsFrom(Provider, UniqueIds.Array(), 0, {}, OnOutput);
+}
+
+void URedwoodClientInterface::LookupExternalFriendsFrom(
+  const FString &Provider,
+  const TArray<FString> &ProviderIds,
+  int32 Start,
+  const TArray<FRedwoodExternalFriend> &Found,
+  FRedwoodListExternalFriendsOutputDelegate OnOutput
+) {
+  if (Start >= ProviderIds.Num()) {
+    FRedwoodListExternalFriendsOutput Output;
+    Output.Friends = Found;
+    OnOutput.ExecuteIfBound(Output);
+    return;
+  }
+
+  const int32 End =
+    FMath::Min(Start + MaxExternalFriendsPerLookup, ProviderIds.Num());
+  TArray<TSharedPtr<FJsonValue>> Ids;
+  for (int32 Index = Start; Index < End; Index++) {
+    Ids.Add(MakeShared<FJsonValueString>(ProviderIds[Index]));
+  }
+
+  TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
+  Payload->SetStringField(TEXT("playerId"), PlayerId);
+  Payload->SetStringField(TEXT("provider"), Provider);
+  Payload->SetArrayField(TEXT("providerIds"), Ids);
+
+  SendFor<FRedwoodListExternalFriendsOutput>(
+    ERedwoodConnection::Director,
+    TEXT("director:friends:lookup-external"),
+    Payload,
+    FRedwoodListExternalFriendsOutputDelegate::CreateWeakLambda(
+      this,
+      [this, Provider, ProviderIds, End, Found, OnOutput](
+        const FRedwoodListExternalFriendsOutput &Part
+      ) {
+        if (!Part.Error.IsEmpty()) {
+          OnOutput.ExecuteIfBound(Part);
+          return;
+        }
+        TArray<FRedwoodExternalFriend> FoundSoFar = Found;
+        FoundSoFar.Append(Part.Friends);
+        LookupExternalFriendsFrom(
+          Provider, ProviderIds, End, FoundSoFar, OnOutput
+        );
+      }
+    ),
+    [Provider](
+      const FJsonObject &Answer, FRedwoodListExternalFriendsOutput &Output
+    ) {
+      for (const TSharedPtr<FJsonValue> &Value :
+           ReadArray(Answer, TEXT("players"))) {
+        const TSharedPtr<FJsonObject> Object = Value->AsObject();
+        const TSharedPtr<FJsonObject> *Player = nullptr;
+        if (Object->TryGetObjectField(TEXT("player"), Player)) {
+          FRedwoodExternalFriend &Friend =
+            Output.Friends.AddDefaulted_GetRef();
+          Friend.Provider = Provider;
+          Friend.ProviderId = Object->GetStringField(TEXT("providerId"));
+          Friend.bIsRedwoodPlayer = true;
+          Friend.Player = ReadPlayer(**Player);
+        }
+      }
+    }
   );
 }
 

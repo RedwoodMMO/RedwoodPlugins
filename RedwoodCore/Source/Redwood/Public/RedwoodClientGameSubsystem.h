@@ -126,6 +126,23 @@ public:
     ERedwoodFriendListType Filter, FRedwoodListPlayersOutputDelegate OnOutput
   );
 
+  // Finds the Redwood players behind the ids of the player's friends on a
+  // platform, such as "steam". To read the friends list too, use the plugin of
+  // that platform, such as URedwoodSteamClientInterface::ListSteamFriends.
+  void LookupExternalFriends(
+    FString Provider,
+    TArray<FString> ProviderIds,
+    FRedwoodListExternalFriendsOutputDelegate OnOutput
+  );
+
+  // Puts the friends from Redwood and from a platform in one list to show, with
+  // everyone in it once: first who plays, then who is online, then by name.
+  UFUNCTION(BlueprintPure, Category = "Redwood")
+  static TArray<FRedwoodExternalFriend> CombineFriendLists(
+    const TArray<FRedwoodPlayer> &RedwoodFriends,
+    const TArray<FRedwoodExternalFriend> &ExternalFriends
+  );
+
   void RequestFriend(
     FString OtherPlayerId, FRedwoodErrorOutputDelegate OnOutput
   );
