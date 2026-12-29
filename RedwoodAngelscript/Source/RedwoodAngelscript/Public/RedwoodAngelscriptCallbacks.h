@@ -49,6 +49,13 @@ DECLARE_DYNAMIC_DELEGATE_OneParam(
   FRedwoodAuthUpdateDynamicCallback, FRedwoodAuthUpdate, Data
 );
 
+UDELEGATE()
+DECLARE_DYNAMIC_DELEGATE_OneParam(
+  FRedwoodListPlayerAuthsOutputDynamicCallback,
+  FRedwoodListPlayerAuthsOutput,
+  Data
+);
+
 // Blobs and save games
 
 UDELEGATE()

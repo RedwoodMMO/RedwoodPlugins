@@ -112,6 +112,84 @@ public:
     );
   }
 
+  UFUNCTION(ScriptCallable)
+  static void ListPlayerAuths(
+    URedwoodClientGameSubsystem *Subsystem,
+    const FRedwoodListPlayerAuthsOutputDynamicCallback &OnOutput
+  ) {
+    Subsystem->ListPlayerAuths(
+      RW_FWD(
+        FRedwoodListPlayerAuthsOutputDelegate,
+        FRedwoodListPlayerAuthsOutput,
+        OnOutput
+      )
+    );
+  }
+
+  UFUNCTION(ScriptCallable)
+  static void LinkPlayerAuth(
+    URedwoodClientGameSubsystem *Subsystem,
+    const FString &Provider,
+    const FString &Username,
+    const FString &Secret,
+    const FRedwoodListPlayerAuthsOutputDynamicCallback &OnOutput
+  ) {
+    Subsystem->LinkPlayerAuth(
+      Provider,
+      Username,
+      Secret,
+      RW_FWD(
+        FRedwoodListPlayerAuthsOutputDelegate,
+        FRedwoodListPlayerAuthsOutput,
+        OnOutput
+      )
+    );
+  }
+
+  UFUNCTION(ScriptCallable)
+  static void LinkPlayerAuthWithDiscord(
+    URedwoodClientGameSubsystem *Subsystem,
+    const FRedwoodListPlayerAuthsOutputDynamicCallback &OnOutput
+  ) {
+    Subsystem->LinkPlayerAuthWithDiscord(
+      RW_FWD(
+        FRedwoodListPlayerAuthsOutputDelegate,
+        FRedwoodListPlayerAuthsOutput,
+        OnOutput
+      )
+    );
+  }
+
+  UFUNCTION(ScriptCallable)
+  static void LinkPlayerAuthWithTwitch(
+    URedwoodClientGameSubsystem *Subsystem,
+    const FRedwoodListPlayerAuthsOutputDynamicCallback &OnOutput
+  ) {
+    Subsystem->LinkPlayerAuthWithTwitch(
+      RW_FWD(
+        FRedwoodListPlayerAuthsOutputDelegate,
+        FRedwoodListPlayerAuthsOutput,
+        OnOutput
+      )
+    );
+  }
+
+  UFUNCTION(ScriptCallable)
+  static void UnlinkPlayerAuth(
+    URedwoodClientGameSubsystem *Subsystem,
+    const FString &Provider,
+    const FRedwoodListPlayerAuthsOutputDynamicCallback &OnOutput
+  ) {
+    Subsystem->UnlinkPlayerAuth(
+      Provider,
+      RW_FWD(
+        FRedwoodListPlayerAuthsOutputDelegate,
+        FRedwoodListPlayerAuthsOutput,
+        OnOutput
+      )
+    );
+  }
+
   // ---------------------------------------------------------------------
   // Realms
   // ---------------------------------------------------------------------
