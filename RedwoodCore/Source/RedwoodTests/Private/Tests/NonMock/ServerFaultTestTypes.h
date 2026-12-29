@@ -4,6 +4,7 @@
 
 #include "CoreMinimal.h"
 
+#include "Engine/NetConnection.h"
 #include "GameFramework/GameModeBase.h"
 #include "GameFramework/GameSession.h"
 #include "GameFramework/GameStateBase.h"
@@ -104,6 +105,16 @@ public:
 
   UPROPERTY()
   FServerTestMetadata Metadata;
+};
+
+// Sends nothing. It only has the state that the engine sets on a kick.
+UCLASS(Transient)
+class UServerTestConnection : public UNetConnection {
+  GENERATED_BODY()
+
+public:
+  virtual void LowLevelSend(void *Data, int32 CountBits, FOutPacketTraits &Traits)
+    override {}
 };
 
 UCLASS()

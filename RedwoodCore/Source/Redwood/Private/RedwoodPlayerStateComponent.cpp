@@ -5,11 +5,15 @@
 #include "RedwoodServerGameSubsystem.h"
 #include "RedwoodZoneSpawn.h"
 
+#include "Engine/ChildConnection.h"
+#include "Engine/NetConnection.h"
 #include "GameFramework/Controller.h"
 #include "GameFramework/GameStateBase.h"
 #include "GameFramework/Pawn.h"
+#include "GameFramework/PlayerController.h"
 #include "GameFramework/PlayerState.h"
 #include "Kismet/GameplayStatics.h"
+#include "Misc/CoreDelegates.h"
 #include "Net/OnlineEngineInterface.h"
 #include "Net/UnrealNetwork.h"
 
@@ -62,7 +66,7 @@ void URedwoodPlayerStateComponent::BeginPlay() {
 void URedwoodPlayerStateComponent::HandlePawnSet(
   APlayerState *Player, APawn *NewPawn, APawn *OldPawn
 ) {
-  LastPawnSave.Reset();
+  DropLastPawnSave();
 
   UWorld *World = GetWorld();
   if (!IsValid(World) || !IsValid(OldPawn) || NewPawn != nullptr) {
@@ -70,7 +74,7 @@ void URedwoodPlayerStateComponent::HandlePawnSet(
   }
 
   // The engine tells us before it takes the controller from the pawn. A kick
-  // destroys the pawn first, and a lost connection destroys the controller
+  // destroys the pawn first, and a closed connection destroys the controller
   // first. A pawn that is only swapped (a vehicle, for example) is neither.
   AController *Controller = OldPawn->GetController();
   if (
@@ -85,9 +89,72 @@ void URedwoodPlayerStateComponent::HandlePawnSet(
     ? GameInstance->GetSubsystem<URedwoodServerGameSubsystem>()
     : nullptr;
   if (IsValid(ServerSubsystem)) {
-    LastPawnSave = ServerSubsystem->CreateLastPawnSave(Player, OldPawn);
-    LastPawnSaveFrame = GFrameCounter;
+    ServerSubsystem->CreateLastPawnSave(Player, OldPawn);
   }
+  if (LastPawnSave.IsValid()) {
+    EndFrameHandle = FCoreDelegates::OnEndFrame.AddUObject(
+      this, &URedwoodPlayerStateComponent::HandleEndFrame
+    );
+  }
+}
+
+void URedwoodPlayerStateComponent::HandleEndFrame() {
+  SettleLastPawnSave();
+}
+
+void URedwoodPlayerStateComponent::DropLastPawnSave() {
+  LastPawnSave.Reset();
+  LastPawnCustomSave.Reset();
+  LastPawnCharacter = FRedwoodCharacterBackend();
+  if (EndFrameHandle.IsValid()) {
+    FCoreDelegates::OnEndFrame.Remove(EndFrameHandle);
+    EndFrameHandle.Reset();
+  }
+}
+
+void URedwoodPlayerStateComponent::SettleLastPawnSave(bool bLeft) {
+  if (!EndFrameHandle.IsValid()) {
+    // There is none, or it is settled
+    return;
+  }
+  if (!bLeft && !IsConnectionClosing()) {
+    DropLastPawnSave();
+    return;
+  }
+
+  FCoreDelegates::OnEndFrame.Remove(EndFrameHandle);
+  EndFrameHandle.Reset();
+
+  // Until the logout, changes to the character (a character op, for example)
+  // are made on top of what the pawn had. A dirty player state wins, as it does
+  // with a pawn.
+  if (!IsCharacterDataDirty()) {
+    RedwoodCharacter = LastPawnCharacter;
+  }
+  LastPawnCharacter = FRedwoodCharacterBackend();
+}
+
+bool URedwoodPlayerStateComponent::IsConnectionClosing() const {
+  const APlayerState *PlayerState = Cast<APlayerState>(GetOwner());
+  const APlayerController *PlayerController = IsValid(PlayerState)
+    ? Cast<APlayerController>(PlayerState->GetOwner())
+    : nullptr;
+  if (!IsValid(PlayerController)) {
+    return false;
+  }
+  if (PlayerController->IsActorBeingDestroyed()) {
+    return true;
+  }
+
+  const auto IsClosing = [](const UNetConnection *Connection) {
+    return Connection &&
+      (Connection->bPendingDestroy ||
+       Connection->GetConnectionState() == USOCK_Closed);
+  };
+  UNetConnection *Connection = Cast<UNetConnection>(PlayerController->Player);
+  // Split screen: the other players of a client close with its connection
+  const UChildConnection *Child = Cast<UChildConnection>(Connection);
+  return IsClosing(Connection) || (Child && IsClosing(Child->Parent));
 }
 
 void URedwoodPlayerStateComponent::TickComponent(
