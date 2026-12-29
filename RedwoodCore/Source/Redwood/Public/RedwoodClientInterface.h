@@ -318,6 +318,9 @@ public:
     FRedwoodRealm InRealm, FRedwoodSocketConnectedDelegate OnRealmConnected
   );
 
+  // Closes the realm connection for good. The player stays logged in.
+  void LeaveRealm();
+
   bool IsRealmConnected(FRedwoodRealm &OutRealm);
   bool IsRealmConnected();
 
@@ -504,6 +507,15 @@ private:
   FTimerHandle DirectorReauthenticationTimer;
   int32 DirectorReauthenticationAttempts = 0;
   bool bRememberLogin = false;
+
+  // Forgets everything about the realm, before its connection is closed. The
+  // selected character stays if the player goes on to the realm it belongs to.
+  void ResetRealmState(const FString &NextRealmId = FString());
+  // The realm of the selected character: the last one that the player tried to
+  // connect to. Empty if there was none since they left.
+  FString CharacterRealmId;
+  // Changes when the answer to an older list of realms must not connect
+  int32 LastFirstRealmRequest = 0;
 
   void InitiateRealmHandshake(
     FRedwoodRealm InRealm, FRedwoodSocketConnectedDelegate OnRealmConnected

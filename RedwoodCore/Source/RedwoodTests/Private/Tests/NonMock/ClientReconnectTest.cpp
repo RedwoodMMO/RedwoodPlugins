@@ -322,3 +322,47 @@ bool FReconnectChangeRealmTest::RunTest(const FString &) {
   End(Test);
   return true;
 }
+
+// The player leaves the realm, but stays logged in.
+FAULT_TEST(FReconnectLeaveRealmTest, "Reconnect.LeaveRealm");
+bool FReconnectLeaveRealmTest::RunTest(const FString &) {
+  const TSharedRef<FFaultTest> Test = Begin(this, true, true);
+  SelectCharacter(Test);
+  Step(
+    Test,
+    TEXT("end the call that waits"),
+    5,
+    [](FFaultTest &T) {
+      T.Fault(TEXT("realm:parties:leave"), TEXT("swallow"));
+      T.Redwood->LeaveParty(T.OnError());
+      T.Redwood->LeaveRealm();
+    },
+    Answered
+  );
+  Wait(Test, 3);
+  Check(Test, [](FFaultTest &T) {
+    T.Test->TestFalse(TEXT("Left"), T.Redwood->IsRealmConnected());
+    T.Test->TestEqual(TEXT("Realm"), T.Redwood->GetRealmId(), TEXT(""));
+    T.Test->TestEqual(TEXT("Character"), T.Redwood->GetCharacterId(), TEXT(""));
+    T.Test->TestTrue(TEXT("Logged in"), T.Redwood->IsLoggedIn());
+    T.Test->TestEqual(TEXT("Not lost"), T.Events->RealmLost, 0);
+    T.Test->TestEqual(TEXT("Not back"), T.Events->RealmBack, 0);
+  });
+  Step(
+    Test,
+    TEXT("stay away when leaving while the realms are listed"),
+    10,
+    [](FFaultTest &T) {
+      ConnectToRealm(T);
+      T.Redwood->LeaveRealm();
+    },
+    [](FFaultTest &T) { return Answered(T) && !Succeeded(T); }
+  );
+  Wait(Test, 2);
+  Check(Test, [](FFaultTest &T) {
+    T.Test->TestFalse(TEXT("Still away"), T.Redwood->IsRealmConnected());
+  });
+  Step(Test, TEXT("connect again"), 10, ConnectToRealm, Succeeded);
+  End(Test);
+  return true;
+}

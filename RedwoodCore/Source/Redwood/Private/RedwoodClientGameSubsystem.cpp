@@ -787,6 +787,12 @@ void URedwoodClientGameSubsystem::InitializeRealmConnection(
   }
 }
 
+void URedwoodClientGameSubsystem::LeaveRealm() {
+  if (URedwoodCommonGameSubsystem::ShouldUseBackend(GetWorld())) {
+    ClientInterface->LeaveRealm();
+  }
+}
+
 bool URedwoodClientGameSubsystem::IsRealmConnected(FRedwoodRealm &CurrentRealm
 ) {
   if (URedwoodCommonGameSubsystem::ShouldUseBackend(GetWorld())) {

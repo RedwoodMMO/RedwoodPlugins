@@ -642,11 +642,17 @@ void URedwoodClientInterface::HandlePingResult(
 ) {
   URedwoodSettings *RedwoodSettings = GetMutableDefault<URedwoodSettings>();
 
+  bool bIsCurrentRegion = false;
   for (auto Itr : Regions) {
     if (Itr.Value->Url == TargetAddress) {
       Itr.Value->RTTs.Add(RTT);
+      bIsCurrentRegion = true;
       break;
     }
+  }
+  if (!bIsCurrentRegion) {
+    // Sent before the regions changed or the player left the realm
+    return;
   }
 
   for (auto Itr : Regions) {
@@ -732,13 +738,11 @@ void URedwoodClientInterface::Logout() {
     PlayerId = TEXT("");
     AuthToken = TEXT("");
     bAuthenticated = false;
-    bRealmAuthenticated = false;
-    bSelectingCharacter = false;
 
     SaveLogin(TEXT(""), TEXT(""));
   }
 
-  TimerManager.ClearTimer(ReauthenticationAttemptTimer);
+  ResetRealmState();
   CloseConnection(Realm);
 
   // They were made as the player who left
@@ -1868,11 +1872,20 @@ void URedwoodClientInterface::ListRealms(
 void URedwoodClientInterface::InitializeConnectionForFirstRealm(
   FRedwoodSocketConnectedDelegate OnRealmConnected
 ) {
+  const int32 Request = ++LastFirstRealmRequest;
   ListRealms(FRedwoodListRealmsOutputDelegate::CreateLambda(
-    [this, OnRealmConnected](const FRedwoodListRealmsOutput &Output) {
+    [this, Request, OnRealmConnected](const FRedwoodListRealmsOutput &Output) {
       if (!Output.Error.IsEmpty()) {
         FRedwoodSocketConnected ConnectionResult;
         ConnectionResult.Error = Output.Error;
+        OnRealmConnected.ExecuteIfBound(ConnectionResult);
+        return;
+      }
+
+      if (Request != LastFirstRealmRequest) {
+        FRedwoodSocketConnected ConnectionResult;
+        ConnectionResult.Error =
+          TEXT("The realm was left, or another realm connection was started.");
         OnRealmConnected.ExecuteIfBound(ConnectionResult);
         return;
       }
@@ -1902,6 +1915,53 @@ void URedwoodClientInterface::InitializeRealmConnection(
   InitiateRealmHandshake(InRealm, OnRealmConnected);
 }
 
+void URedwoodClientInterface::LeaveRealm() {
+  // Answers of a handshake that isn't through don't count any more
+  const int32 Handshake = ++LastRealmHandshake;
+  ResetRealmState();
+  CloseConnection(Realm);
+  // The callbacks can connect to a realm, which already ended the rest.
+  if (Handshake != LastRealmHandshake) {
+    return;
+  }
+  EndTicket(
+    ERedwoodTicketingUpdateType::TicketError,
+    RedwoodRequestErrors::ConnectionLost
+  );
+  if (Handshake != LastRealmHandshake) {
+    return;
+  }
+  EndRealmHandshake(TEXT("Left the realm."));
+}
+
+void URedwoodClientInterface::ResetRealmState(const FString &NextRealmId) {
+  LastFirstRealmRequest++;
+  TimerManager.ClearTimer(ReauthenticationAttemptTimer);
+  TimerManager.ClearTimer(PingTimer);
+
+  CurrentRealm = FRedwoodRealm();
+  CurrentRealmId.Empty();
+  bSentRealmConnected = false;
+  bRealmDisconnected = true;
+  bRealmAuthenticated = false;
+  bSelectingCharacter = false;
+  LastCharacterSelection++;
+
+  CurrentParty = FRedwoodParty();
+  ServerConnection.Empty();
+  ServerToken.Empty();
+  Regions.Empty();
+  PingAverages.Empty();
+
+  const bool bMayKeepCharacter = !NextRealmId.IsEmpty() &&
+    (CharacterRealmId.IsEmpty() || CharacterRealmId == NextRealmId);
+  if (!bMayKeepCharacter) {
+    SelectedCharacterId.Empty();
+    CharacterNamesById.Empty();
+  }
+  CharacterRealmId = NextRealmId;
+}
+
 void URedwoodClientInterface::InitiateRealmHandshake(
   FRedwoodRealm InRealm, FRedwoodSocketConnectedDelegate OnRealmConnected
 ) {
@@ -1912,10 +1972,7 @@ void URedwoodClientInterface::InitiateRealmHandshake(
     return;
   }
 
-  CurrentRealm = FRedwoodRealm();
-  bRealmAuthenticated = false;
-  bSelectingCharacter = false;
-  TimerManager.ClearTimer(ReauthenticationAttemptTimer);
+  ResetRealmState(InRealm.Id);
   const FRedwoodSocketConnectedDelegate Previous = OnFirstRealmHandshake;
   OnFirstRealmHandshake = OnRealmConnected;
   const int32 Handshake = ++LastRealmHandshake;
@@ -1953,8 +2010,6 @@ void URedwoodClientInterface::InitiateRealmHandshake(
       );
       BindRealmEvents();
       OnConnectionCreated.Broadcast(ERedwoodConnection::Realm);
-      bSentRealmConnected = false;
-      bRealmDisconnected = true;
 
       Realm->OnReconnectionCallback = [InRealm, this](
                                         unsigned ReconnectionAttempt,
