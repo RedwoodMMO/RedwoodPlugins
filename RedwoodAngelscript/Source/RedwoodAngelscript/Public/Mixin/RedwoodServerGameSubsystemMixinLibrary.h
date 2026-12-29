@@ -26,8 +26,8 @@ class USaveGame;
  * OnTrackedPartiesUpdated. The plugin calls are on the object GetPlugins()
  * returns; see RedwoodPluginsMixinLibrary.h.
  *
- * SendNearbyChatMessage takes no callback, so it is a plain forward: it is here
- * only because it is not a UFUNCTION upstream.
+ * SendNearbyChatMessage and SendTeamChatMessage take no callback, so they are
+ * plain forwards: they are here only because they are not UFUNCTIONs upstream.
  */
 UCLASS(Meta = (ScriptMixin = "URedwoodServerGameSubsystem"))
 class REDWOODANGELSCRIPT_API URedwoodServerGameSubsystemScriptMixinLibrary
@@ -307,9 +307,9 @@ public:
   // ---------------------------------------------------------------------
 
   /**
-   * Nearby chat is the one channel a client cannot send, because it needs a
-   * server-vouched position and a server-decided audience. Call this from a
-   * Server RPC once the player has typed something.
+   * A client cannot send nearby chat, because it needs a server-vouched
+   * position and a server-decided audience. Call this from a Server RPC once
+   * the player has typed something.
    */
   UFUNCTION(ScriptCallable)
   static void SendNearbyChatMessage(
@@ -321,6 +321,23 @@ public:
   ) {
     Subsystem->SendNearbyChatMessage(
       SenderCharacterId, Message, Location, RecipientCharacterIds
+    );
+  }
+
+  /**
+   * A client cannot send team chat, because only the game server knows the
+   * teams. Call this from a Server RPC once the player has typed something.
+   */
+  UFUNCTION(ScriptCallable)
+  static void SendTeamChatMessage(
+    URedwoodServerGameSubsystem *Subsystem,
+    const FString &SenderCharacterId,
+    const FString &Message,
+    const TArray<FString> &RecipientCharacterIds,
+    const FString &TeamId = TEXT("")
+  ) {
+    Subsystem->SendTeamChatMessage(
+      SenderCharacterId, Message, RecipientCharacterIds, TeamId
     );
   }
 };
