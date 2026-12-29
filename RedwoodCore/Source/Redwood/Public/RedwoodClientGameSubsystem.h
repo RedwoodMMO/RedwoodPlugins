@@ -95,8 +95,16 @@ public:
     FRedwoodAuthUpdateDelegate OnUpdate
   );
 
-  void LoginWithDiscord(bool bRememberMe, FRedwoodAuthUpdateDelegate OnUpdate);
-  void LoginWithTwitch(bool bRememberMe, FRedwoodAuthUpdateDelegate OnUpdate);
+  void LoginWithDiscord(
+    bool bRememberMe,
+    FRedwoodAuthUpdateDelegate OnUpdate,
+    ERedwoodOAuthUrlMode UrlMode = ERedwoodOAuthUrlMode::OpenBrowser
+  );
+  void LoginWithTwitch(
+    bool bRememberMe,
+    FRedwoodAuthUpdateDelegate OnUpdate,
+    ERedwoodOAuthUrlMode UrlMode = ERedwoodOAuthUrlMode::OpenBrowser
+  );
 
   UFUNCTION(BlueprintPure, Category = "Redwood")
   FString GetNickname();

@@ -34,6 +34,8 @@ public class Redwood : ModuleRules {
         "CoreUObject",
         "CoreOnline",
         "Engine",
+        // Percent-encoding for URLs
+        "HTTP",
         // Push-model replication (MARK_PROPERTY_DIRTY) lives in NetCore.
         "NetCore",
         "LatencyChecker",
