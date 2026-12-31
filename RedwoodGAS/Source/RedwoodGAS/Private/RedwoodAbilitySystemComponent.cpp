@@ -275,6 +275,10 @@ void URedwoodAbilitySystemComponent::RedwoodPlayerStateCharacterUpdatedRun() {
     : nullptr;
 
   if (IsValid(PlayerStateComponent)) {
+    if (!PlayerStateComponent->RedwoodCharacter.Id.IsEmpty()) {
+      bPersistedDataLoaded = true;
+    }
+
     FRedwoodCharacterBackend RedwoodCharacterBackend =
       PlayerStateComponent->RedwoodCharacter;
 

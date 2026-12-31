@@ -252,6 +252,12 @@ public:
   // the column, or loading it failed.
   bool ReloadCharacterColumn(const FString &Section);
 
+  // False while the character's data is loading, and when some of it couldn't
+  // be loaded. The variables then don't have what was saved.
+  bool IsCharacterLoaded() const {
+    return bCharacterLoaded;
+  }
+
   void ClearDirtyFlags() {
     bPlayerDataDirty = false;
     bCharacterCreatorDataDirty = false;
@@ -293,6 +299,8 @@ private:
 
   UFUNCTION()
   void OnRep_RedwoodCharacterUpdated();
+
+  bool bCharacterLoaded = false;
 
   bool bPlayerDataDirty = false;
   bool bCharacterCreatorDataDirty = false;

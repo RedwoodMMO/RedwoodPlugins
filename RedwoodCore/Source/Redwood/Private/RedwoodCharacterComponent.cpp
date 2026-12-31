@@ -325,6 +325,10 @@ void URedwoodCharacterComponent::RedwoodPlayerStateCharacterUpdated() {
     RedwoodCharacterId = RedwoodCharacterBackend.Id;
     RedwoodCharacterName = RedwoodCharacterBackend.Name;
 
+    // Until everything is loaded, because a failure kicks the player right away
+    bCharacterLoaded = false;
+    bool bFailed = false;
+
     MARK_PROPERTY_DIRTY_FROM_NAME(
       URedwoodCharacterComponent, RedwoodPlayerId, this
     );
@@ -346,6 +350,8 @@ void URedwoodCharacterComponent::RedwoodPlayerStateCharacterUpdated() {
       );
 
       if (bErrored) {
+        bFailed = true;
+
         // kick the player as they're not compatible with the server
         APlayerController *PlayerController =
           PlayerState->GetPlayerController();
@@ -377,6 +383,8 @@ void URedwoodCharacterComponent::RedwoodPlayerStateCharacterUpdated() {
       );
 
       if (bErrored) {
+        bFailed = true;
+
         // kick the player as they're not compatible with the server
         APlayerController *PlayerController =
           PlayerState->GetPlayerController();
@@ -408,6 +416,8 @@ void URedwoodCharacterComponent::RedwoodPlayerStateCharacterUpdated() {
       );
 
       if (bErrored) {
+        bFailed = true;
+
         // kick the player as they're not compatible with the server
         APlayerController *PlayerController =
           PlayerState->GetPlayerController();
@@ -439,6 +449,8 @@ void URedwoodCharacterComponent::RedwoodPlayerStateCharacterUpdated() {
       );
 
       if (bErrored) {
+        bFailed = true;
+
         // kick the player as they're not compatible with the server
         APlayerController *PlayerController =
           PlayerState->GetPlayerController();
@@ -470,6 +482,8 @@ void URedwoodCharacterComponent::RedwoodPlayerStateCharacterUpdated() {
       );
 
       if (bErrored) {
+        bFailed = true;
+
         // kick the player as they're not compatible with the server
         APlayerController *PlayerController =
           PlayerState->GetPlayerController();
@@ -501,6 +515,8 @@ void URedwoodCharacterComponent::RedwoodPlayerStateCharacterUpdated() {
       );
 
       if (bErrored) {
+        bFailed = true;
+
         // kick the player as they're not compatible with the server
         APlayerController *PlayerController =
           PlayerState->GetPlayerController();
@@ -532,6 +548,8 @@ void URedwoodCharacterComponent::RedwoodPlayerStateCharacterUpdated() {
       );
 
       if (bErrored) {
+        bFailed = true;
+
         // kick the player as they're not compatible with the server
         APlayerController *PlayerController =
           PlayerState->GetPlayerController();
@@ -551,6 +569,8 @@ void URedwoodCharacterComponent::RedwoodPlayerStateCharacterUpdated() {
         MarkAbilitySystemDirty();
       }
     }
+
+    bCharacterLoaded = !bFailed;
 
     // Broadcast locally on the server, then bump the replicated counter so the
     // notify fires on clients once the updated fields have been applied.

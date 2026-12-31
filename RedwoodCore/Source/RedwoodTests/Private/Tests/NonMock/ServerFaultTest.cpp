@@ -616,6 +616,215 @@ namespace RedwoodServerTest {
     return true;
   }
 
+  void Play(const TSharedRef<FServerTest> &Test, FStart Before = nullptr) {
+    Step(
+      Test,
+      TEXT("play"),
+      5,
+      [Before](FServerTest &T) {
+        if (Before) {
+          Before(T);
+        }
+        T.Player->Possess(T.World->SpawnActor<AServerTestPawn>());
+      },
+      [](FServerTest &T) { return T.Player->GetPawn() != nullptr; }
+    );
+  }
+
+  void ChangePawn(FServerTest &T) {
+    AServerTestPawn *Pawn = CastChecked<AServerTestPawn>(T.Player->GetPawn());
+    Pawn->SetActorLocation(FVector(100, 200, 300));
+    Pawn->Metadata.Text = TEXT("pawn");
+    Pawn->Redwood->MarkMetadataDirty();
+    Pawn->Persistence->bDirty = true;
+  }
+
+  // What the engine leaves behind after AGameSession::KickPlayer: the pawn is
+  // gone, and the connection is marked, but the controller stays until the
+  // connection is cleaned up. This sets that state by hand, because these
+  // players have no real connection. It doesn't show that the engine does this,
+  // only a kick on a real server does.
+  void MarkAsKicked(FServerTest &T) {
+    if (T.Player->GetPawn()) {
+      T.Player->GetPawn()->Destroy();
+    }
+    UServerTestConnection *Connection = NewObject<UServerTestConnection>();
+    Connection->bPendingDestroy = true;
+    T.Player->Player = Connection;
+  }
+
+  // `Start` runs in the frame of the leave.
+  void LeaveAndSave(const TSharedRef<FServerTest> &Test, FStart Start) {
+    StepStats(
+      Test,
+      TEXT("save and leave"),
+      5,
+      [Start](FServerTest &T) {
+        T.Reset();
+        if (Start) {
+          Start(T);
+        }
+        // As APlayerController::OnNetCleanup does
+        T.Player->Player = nullptr;
+        T.Leave();
+      },
+      [](FServerTest &T) { return T.SavedBeforeLeft(); }
+    );
+  }
+
+  void CheckSaved(
+    const TSharedRef<FServerTest> &Test,
+    const FString &Metadata,
+    const FString &Custom,
+    bool bPosition
+  ) {
+    StepStats(
+      Test,
+      TEXT("check the last save"),
+      1,
+      nullptr,
+      [Metadata, Custom, bPosition](FServerTest &T) {
+        T.Test->TestEqual(
+          TEXT("Data"), T.SavedText(TEXT("metadata")), Metadata
+        );
+        T.Test->TestEqual(
+          TEXT("The pawn's own data"),
+          T.SavedText(TEXT("abilitySystem")),
+          Custom
+        );
+        const TSharedPtr<FJsonObject> *Location = nullptr;
+        const bool bHasPosition =
+          T.Saved()->TryGetObjectField(TEXT("lastLocation"), Location);
+        T.Test->TestEqual(TEXT("Has a position"), bHasPosition, bPosition);
+        if (bHasPosition) {
+          T.Test->TestEqual(
+            TEXT("X"),
+            (*Location)
+              ->GetObjectField(TEXT("transform"))
+              ->GetObjectField(TEXT("location"))
+              ->GetNumberField(TEXT("x")),
+            100.0
+          );
+        }
+        return true;
+      }
+    );
+  }
+
+  // The last save has what the pawn had, although the pawn is gone by then.
+  SERVER_TEST(FServerLeavePawnTest, "Leave.Pawn");
+  bool FServerLeavePawnTest::RunTest(const FString &) {
+    const TSharedRef<FServerTest> Test = Run(this, true);
+    Play(Test);
+    LeaveAndSave(Test, ChangePawn);
+    CheckSaved(Test, TEXT("pawn"), TEXT("custom"), true);
+    End(Test);
+    return true;
+  }
+
+  // The player state's data wins, but not over the pawn's own components.
+  SERVER_TEST(FServerLeavePawnDirtyTest, "Leave.PawnDirtyPlayerState");
+  bool FServerLeavePawnDirtyTest::RunTest(const FString &) {
+    const TSharedRef<FServerTest> Test = Run(this, true);
+    Play(Test);
+    LeaveAndSave(Test, [](FServerTest &T) {
+      ChangePawn(T);
+      T.Change(TEXT("newer"));
+      const TSharedPtr<FJsonObject> Old = MakeShared<FJsonObject>();
+      Old->SetStringField(TEXT("text"), TEXT("old"));
+      URedwoodPlayerStateComponent *Component = T.PlayerState()->Redwood;
+      Component->RedwoodCharacter.AbilitySystem =
+        NewObject<USIOJsonObject>(Component);
+      Component->RedwoodCharacter.AbilitySystem->SetRootObject(Old);
+    });
+    CheckSaved(Test, TEXT("newer"), TEXT("custom"), true);
+    End(Test);
+    return true;
+  }
+
+  // The logout of a kicked player comes many frames after their pawn is gone.
+  SERVER_TEST(FServerLeaveKickedTest, "Leave.MarkedAsKicked");
+  bool FServerLeaveKickedTest::RunTest(const FString &) {
+    const TSharedRef<FServerTest> Test = Run(this, true);
+    Play(Test);
+    Step(
+      Test,
+      TEXT("kick"),
+      5,
+      [](FServerTest &T) {
+        ChangePawn(T);
+        MarkAsKicked(T);
+      },
+      [](FServerTest &T) { return T.Player->GetPawn() == nullptr; }
+    );
+    WaitFor(Test, 2);
+    LeaveAndSave(Test, nullptr);
+    CheckSaved(Test, TEXT("pawn"), TEXT("custom"), true);
+    End(Test);
+    return true;
+  }
+
+  // A pawn that died earlier has no part in the last save, also when the player
+  // is kicked after that.
+  static void TestLeaveDead(FAutomationTestBase *InTest, bool bKick) {
+    const TSharedRef<FServerTest> Test = Run(InTest, true);
+    Play(Test);
+    Step(
+      Test,
+      TEXT("die"),
+      5,
+      [](FServerTest &T) {
+        ChangePawn(T);
+        T.Player->GetPawn()->Destroy();
+      },
+      [](FServerTest &T) { return T.Player->GetPawn() == nullptr; }
+    );
+    WaitFor(Test, 0.2);
+    if (bKick) {
+      Step(
+        Test,
+        TEXT("kick"),
+        5,
+        MarkAsKicked,
+        [](FServerTest &) { return true; }
+      );
+      WaitFor(Test, 1);
+    }
+    LeaveAndSave(Test, [](FServerTest &T) { T.Change(TEXT("newer")); });
+    CheckSaved(Test, TEXT("newer"), TEXT(""), false);
+    End(Test);
+  }
+
+  SERVER_TEST(FServerLeaveDeadTest, "Leave.Dead");
+  bool FServerLeaveDeadTest::RunTest(const FString &) {
+    TestLeaveDead(this, false);
+    return true;
+  }
+
+  SERVER_TEST(FServerLeaveDeadKickedTest, "Leave.DeadMarkedAsKicked");
+  bool FServerLeaveDeadKickedTest::RunTest(const FString &) {
+    TestLeaveDead(this, true);
+    return true;
+  }
+
+  // Data without a schemaVersion can't be loaded, so the pawn has only defaults.
+  SERVER_TEST(FServerLeaveNotLoadedTest, "Leave.NotLoaded");
+  bool FServerLeaveNotLoadedTest::RunTest(const FString &) {
+    const TSharedRef<FServerTest> Test = Run(this, true);
+    Play(Test, [](FServerTest &T) {
+      const TSharedPtr<FJsonObject> Data = MakeShared<FJsonObject>();
+      Data->SetStringField(TEXT("text"), TEXT("unknown"));
+      URedwoodPlayerStateComponent *Component = T.PlayerState()->Redwood;
+      Component->RedwoodCharacter.Metadata =
+        NewObject<USIOJsonObject>(Component);
+      Component->RedwoodCharacter.Metadata->SetRootObject(Data);
+    });
+    LeaveAndSave(Test, nullptr);
+    CheckSaved(Test, TEXT(""), TEXT(""), false);
+    End(Test);
+    return true;
+  }
+
   // The game starts although loading it fails at first, and then it saves.
   static void TestLoad(FAutomationTestBase *InTest, FStart Start) {
     const TSharedRef<FServerTest> Test = Connect(InTest);

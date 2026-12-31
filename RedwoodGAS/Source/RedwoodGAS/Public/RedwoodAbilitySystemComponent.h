@@ -33,6 +33,9 @@ public:
   //~ Begin IRedwoodPersistenceComponentInterface Interface
   bool AddPersistedData(TSharedPtr<FJsonObject> JsonObject, bool bForce)
     override;
+  bool IsPersistedDataLoaded() const override {
+    return bPersistedDataLoaded;
+  }
   //~ End IRedwoodPersistenceComponentInterface Interface
 
 protected:
@@ -97,7 +100,9 @@ public:
    *
    * When true, those automatic triggers no longer deserialize directly.
    * Deserialization is instead driven explicitly by calling ReinitializeASC(),
-   * letting you control its timing relative to your own ASC setup.
+   * letting you control its timing relative to your own ASC setup. That call
+   * also tells the ASC that the data is loaded: if the ASC is on a pawn and the
+   * player leaves before it, the last save doesn't have the ASC.
    *
    * This can be set in the Blueprint editor or in the C++ CDO of a child class.
    */
@@ -150,6 +155,9 @@ protected:
   void DeserializeASC(TSharedPtr<FJsonObject> Data);
 
 private:
+  // The character's data was loaded into this ASC
+  bool bPersistedDataLoaded = false;
+
   UFUNCTION()
   void OnControllerChanged(
     APawn *Pawn, AController *OldController, AController *NewController

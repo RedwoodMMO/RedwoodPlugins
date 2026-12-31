@@ -56,6 +56,7 @@ public:
   }
 
   //~ Begin UActorComponent Interface
+  virtual void BeginPlay() override;
   virtual void TickComponent(
     float DeltaTime,
     enum ELevelTick TickType,
@@ -165,9 +166,38 @@ public:
   // The last save failed, so the next one has everything.
   bool bSaveEverything = false;
 
+  // What a pawn had to save when it or the player's controller was being
+  // destroyed. The engine removes the pawn of a player who leaves before the
+  // game mode's logout, so the last save takes the pawn's part from here. A
+  // pawn that died has one too, until SettleLastPawnSave drops it.
+  // NOT AVAILABLE ON CLIENTS
+  TSharedPtr<FJsonObject> LastPawnSave;
+
+  // The part of it that the game's own persistence components wrote
+  TSharedPtr<FJsonObject> LastPawnCustomSave;
+
+  // RedwoodCharacter with what that pawn had, until it is settled
+  UPROPERTY()
+  FRedwoodCharacterBackend LastPawnCharacter;
+
+  // Keeps LastPawnSave if the player is leaving, and drops it if the pawn just
+  // died. It runs at the end of the frame, or earlier when something needs to
+  // know. A kick destroys the pawn and marks the connection in one call, but the
+  // logout comes later, when the client has answered or the connection timed
+  // out.
+  void SettleLastPawnSave(bool bLeft = false);
+
 private:
   UFUNCTION()
   void OnRep_PartyId();
+
+  UFUNCTION()
+  void HandlePawnSet(APlayerState *Player, APawn *NewPawn, APawn *OldPawn);
+
+  void HandleEndFrame();
+  void DropLastPawnSave();
+  bool IsConnectionClosing() const;
+  FDelegateHandle EndFrameHandle;
 
   TWeakObjectPtr<APlayerState> OwnerPlayerState = nullptr;
 
