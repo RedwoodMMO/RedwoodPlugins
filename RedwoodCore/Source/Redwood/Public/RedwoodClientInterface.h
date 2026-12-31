@@ -131,8 +131,16 @@ public:
     bool bBypassProviderCheck = false
   );
 
-  void LoginWithDiscord(bool bRememberMe, FRedwoodAuthUpdateDelegate OnUpdate);
-  void LoginWithTwitch(bool bRememberMe, FRedwoodAuthUpdateDelegate OnUpdate);
+  void LoginWithDiscord(
+    bool bRememberMe,
+    FRedwoodAuthUpdateDelegate OnUpdate,
+    ERedwoodOAuthUrlMode UrlMode = ERedwoodOAuthUrlMode::OpenBrowser
+  );
+  void LoginWithTwitch(
+    bool bRememberMe,
+    FRedwoodAuthUpdateDelegate OnUpdate,
+    ERedwoodOAuthUrlMode UrlMode = ERedwoodOAuthUrlMode::OpenBrowser
+  );
 
   FString GetNickname();
 
@@ -521,8 +529,19 @@ private:
     TFunction<void(const FString &Error, bool bCanceled)> OnUnanswered,
     FRedwoodAuthUpdateDelegate OnUpdate
   );
+  // For the providers where the player approves the login in a browser.
+  // `Provider` is the name in the backend's events.
+  void StartProviderLogin(
+    const FString &Provider,
+    bool bRememberMe,
+    ERedwoodOAuthUrlMode UrlMode,
+    TFunction<FString(
+      const FString &ClientId, const FString &State, const FString &RedirectUri
+    )> MakeAuthorizationUrl,
+    FRedwoodAuthUpdateDelegate OnUpdate
+  );
   void FinishProviderLogin(
-    const TCHAR *Event,
+    const FString &Event,
     const FString &State,
     bool bRememberMe,
     int32 LoginId,

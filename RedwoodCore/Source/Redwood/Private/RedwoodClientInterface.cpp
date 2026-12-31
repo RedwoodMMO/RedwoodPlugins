@@ -10,6 +10,7 @@
 #include "RedwoodSettings.h"
 
 #include "GameFramework/GameplayMessageSubsystem.h"
+#include "GenericPlatform/GenericPlatformHttp.h"
 #include "Kismet/GameplayStatics.h"
 #include "Kismet/KismetStringLibrary.h"
 #include "LatencyCheckerLibrary.h"
@@ -977,7 +978,7 @@ void URedwoodClientInterface::SendLogin(
 }
 
 void URedwoodClientInterface::FinishProviderLogin(
-  const TCHAR *Event,
+  const FString &Event,
   const FString &State,
   bool bRememberMe,
   int32 LoginId,
@@ -1020,167 +1021,153 @@ void URedwoodClientInterface::FinishProviderLogin(
   );
 }
 
-void URedwoodClientInterface::LoginWithDiscord(
-  bool bRememberMe, FRedwoodAuthUpdateDelegate OnUpdate
+void URedwoodClientInterface::StartProviderLogin(
+  const FString &Provider,
+  bool bRememberMe,
+  ERedwoodOAuthUrlMode UrlMode,
+  TFunction<FString(
+    const FString &ClientId, const FString &State, const FString &RedirectUri
+  )> MakeAuthorizationUrl,
+  FRedwoodAuthUpdateDelegate OnUpdate
 ) {
   if (!Director.IsValid() || !Director->bIsConnected) {
-    FRedwoodAuthUpdate Update;
-    Update.Type = ERedwoodAuthUpdateType::Error;
-    Update.Message = TEXT("Not connected to Director.");
-    OnUpdate.ExecuteIfBound(Update);
+    EndLogin(
+      OnUpdate,
+      ERedwoodAuthUpdateType::Error,
+      TEXT("Not connected to Director.")
+    );
     return;
   }
 
-  TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
-
   const int32 LoginId = ++LastLogin;
   TimerManager.ClearTimer(DirectorReauthenticationTimer);
+  const FString EventPrefix = TEXT("player:login:") + Provider;
   SendRequest(
     ERedwoodConnection::Director,
-    TEXT("player:login:discord:initialize"),
-    Payload,
-    [this, bRememberMe, LoginId, OnUpdate](const FRedwoodAnswer &Answer) {
+    *(EventPrefix + TEXT(":initialize")),
+    MakeShareable(new FJsonObject),
+    [this,
+     Provider,
+     EventPrefix,
+     bRememberMe,
+     UrlMode,
+     MakeAuthorizationUrl = MoveTemp(MakeAuthorizationUrl),
+     LoginId,
+     OnUpdate](const FRedwoodAnswer &Answer) {
       if (!IsLatestLogin(LoginId, OnUpdate)) {
         return;
       }
-      if (Answer.Error.IsEmpty()) {
-        const TSharedPtr<FJsonObject> &MessageObject = Answer.Object;
-        FString ClientId = MessageObject->GetStringField(TEXT("clientId"));
-        FString State = MessageObject->GetStringField(TEXT("state"));
-        FString RedirectUri =
-          MessageObject->GetStringField(TEXT("redirectUri"));
+      if (!Answer.Error.IsEmpty()) {
+        EndLogin(OnUpdate, ERedwoodAuthUpdateType::Error, Answer.Error);
+        return;
+      }
 
-        // Validate the backend-supplied redirectUri targets the
-        // same origin as the director we're connected to. A
-        // compromised/malicious director could otherwise send us off
-        // to an attacker-controlled callback after the user grants
-        // OAuth consent, leaking the auth code.
-        const FString ExpectedRedirectPrefix = GetDirectorOriginAsHttp();
-        if (!RedirectUri.StartsWith(
-              ExpectedRedirectPrefix, ESearchCase::IgnoreCase
-            )) {
-          UE_LOG(
-            LogRedwood,
-            Error,
-            TEXT(
-              "Refusing Discord OAuth: redirectUri %s does not match the connected director origin %s"
-            ),
-            *RedirectUri,
-            *ExpectedRedirectPrefix
-          );
-          FRedwoodAuthUpdate Update;
-          Update.Type = ERedwoodAuthUpdateType::Error;
-          Update.Message =
-            TEXT("Login canceled: server returned an unexpected redirect URL.");
-          OnUpdate.ExecuteIfBound(Update);
+      const FString ClientId = Answer.Object->GetStringField(TEXT("clientId"));
+      const FString State = Answer.Object->GetStringField(TEXT("state"));
+      const FString RedirectUri =
+        Answer.Object->GetStringField(TEXT("redirectUri"));
+
+      // Validate the backend-supplied redirectUri targets the
+      // same origin as the director we're connected to. A
+      // compromised/malicious director could otherwise send us off
+      // to an attacker-controlled callback after the user grants
+      // OAuth consent, leaking the auth code.
+      const FString ExpectedRedirectPrefix = GetDirectorOriginAsHttp();
+      if (!RedirectUri.StartsWith(
+            ExpectedRedirectPrefix, ESearchCase::IgnoreCase
+          )) {
+        UE_LOG(
+          LogRedwood,
+          Error,
+          TEXT(
+            "Refusing %s OAuth: redirectUri %s does not match the connected director origin %s"
+          ),
+          *Provider,
+          *RedirectUri,
+          *ExpectedRedirectPrefix
+        );
+        EndLogin(
+          OnUpdate,
+          ERedwoodAuthUpdateType::Error,
+          TEXT("Login canceled: server returned an unexpected redirect URL.")
+        );
+        return;
+      }
+
+      const FString AuthorizationUrl = MakeAuthorizationUrl(
+        FGenericPlatformHttp::UrlEncode(ClientId),
+        FGenericPlatformHttp::UrlEncode(State),
+        FGenericPlatformHttp::UrlEncode(RedirectUri)
+      );
+
+      if (UrlMode != ERedwoodOAuthUrlMode::OpenBrowser) {
+        FRedwoodAuthUpdate Update;
+        Update.Type = ERedwoodAuthUpdateType::AuthorizationUrl;
+        Update.Message = AuthorizationUrl;
+        OnUpdate.ExecuteIfBound(Update);
+        // The game can log out or start another login from there
+        if (!IsLatestLogin(LoginId, OnUpdate)) {
           return;
         }
-
-        FString AuthorizationUrl = FString::Printf(
-          TEXT(
-            "https://discord.com/oauth2/authorize?response_type=code&client_id=%s&scope=identify&state=%s&redirect_uri=%s&prompt=none&integration_type=1"
-          ),
-          *ClientId,
-          *State,
-          *RedirectUri
-        );
-
-        // open the browser
-        FPlatformProcess::LaunchURL(*AuthorizationUrl, nullptr, nullptr);
-
-        FinishProviderLogin(
-          TEXT("player:login:discord:finalize"),
-          State,
-          bRememberMe,
-          LoginId,
-          OnUpdate
-        );
-      } else {
-        EndLogin(OnUpdate, ERedwoodAuthUpdateType::Error, Answer.Error);
       }
+      if (UrlMode != ERedwoodOAuthUrlMode::ProvideUrl) {
+        FPlatformProcess::LaunchURL(*AuthorizationUrl, nullptr, nullptr);
+      }
+
+      FinishProviderLogin(
+        EventPrefix + TEXT(":finalize"), State, bRememberMe, LoginId, OnUpdate
+      );
     }
   );
 }
 
-void URedwoodClientInterface::LoginWithTwitch(
-  bool bRememberMe, FRedwoodAuthUpdateDelegate OnUpdate
+void URedwoodClientInterface::LoginWithDiscord(
+  bool bRememberMe,
+  FRedwoodAuthUpdateDelegate OnUpdate,
+  ERedwoodOAuthUrlMode UrlMode
 ) {
-  if (!Director.IsValid() || !Director->bIsConnected) {
-    FRedwoodAuthUpdate Update;
-    Update.Type = ERedwoodAuthUpdateType::Error;
-    Update.Message = TEXT("Not connected to Director.");
-    OnUpdate.ExecuteIfBound(Update);
-    return;
-  }
+  StartProviderLogin(
+    TEXT("discord"),
+    bRememberMe,
+    UrlMode,
+    [](
+      const FString &ClientId, const FString &State, const FString &RedirectUri
+    ) {
+      return FString::Printf(
+        TEXT(
+          "https://discord.com/oauth2/authorize?response_type=code&client_id=%s&scope=identify&state=%s&redirect_uri=%s&prompt=none&integration_type=1"
+        ),
+        *ClientId,
+        *State,
+        *RedirectUri
+      );
+    },
+    OnUpdate
+  );
+}
 
-  TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
-
-  const int32 LoginId = ++LastLogin;
-  TimerManager.ClearTimer(DirectorReauthenticationTimer);
-  SendRequest(
-    ERedwoodConnection::Director,
-    TEXT("player:login:twitch:initialize"),
-    Payload,
-    [this, bRememberMe, LoginId, OnUpdate](const FRedwoodAnswer &Answer) {
-      if (!IsLatestLogin(LoginId, OnUpdate)) {
-        return;
-      }
-      if (Answer.Error.IsEmpty()) {
-        const TSharedPtr<FJsonObject> &MessageObject = Answer.Object;
-        FString ClientId = MessageObject->GetStringField(TEXT("clientId"));
-        FString State = MessageObject->GetStringField(TEXT("state"));
-        FString RedirectUri =
-          MessageObject->GetStringField(TEXT("redirectUri"));
-
-        // Validate the backend-supplied redirectUri targets the
-        // same origin as the director we're connected to. A
-        // compromised/malicious director could otherwise send us off
-        // to an attacker-controlled callback after the user grants
-        // OAuth consent, leaking the auth code.
-        const FString ExpectedRedirectPrefix = GetDirectorOriginAsHttp();
-        if (!RedirectUri.StartsWith(
-              ExpectedRedirectPrefix, ESearchCase::IgnoreCase
-            )) {
-          UE_LOG(
-            LogRedwood,
-            Error,
-            TEXT(
-              "Refusing Twitch OAuth: redirectUri %s does not match the connected director origin %s"
-            ),
-            *RedirectUri,
-            *ExpectedRedirectPrefix
-          );
-          FRedwoodAuthUpdate Update;
-          Update.Type = ERedwoodAuthUpdateType::Error;
-          Update.Message =
-            TEXT("Login canceled: server returned an unexpected redirect URL.");
-          OnUpdate.ExecuteIfBound(Update);
-          return;
-        }
-
-        FString AuthorizationUrl = FString::Printf(
-          TEXT(
-            "https://id.twitch.tv/oauth2/authorize?response_type=code&client_id=%s&state=%s&redirect_uri=%s&scope="
-          ),
-          *ClientId,
-          *State,
-          *RedirectUri
-        );
-
-        // open the browser
-        FPlatformProcess::LaunchURL(*AuthorizationUrl, nullptr, nullptr);
-
-        FinishProviderLogin(
-          TEXT("player:login:twitch:finalize"),
-          State,
-          bRememberMe,
-          LoginId,
-          OnUpdate
-        );
-      } else {
-        EndLogin(OnUpdate, ERedwoodAuthUpdateType::Error, Answer.Error);
-      }
-    }
+void URedwoodClientInterface::LoginWithTwitch(
+  bool bRememberMe,
+  FRedwoodAuthUpdateDelegate OnUpdate,
+  ERedwoodOAuthUrlMode UrlMode
+) {
+  StartProviderLogin(
+    TEXT("twitch"),
+    bRememberMe,
+    UrlMode,
+    [](
+      const FString &ClientId, const FString &State, const FString &RedirectUri
+    ) {
+      return FString::Printf(
+        TEXT(
+          "https://id.twitch.tv/oauth2/authorize?response_type=code&client_id=%s&state=%s&redirect_uri=%s&scope="
+        ),
+        *ClientId,
+        *State,
+        *RedirectUri
+      );
+    },
+    OnUpdate
   );
 }
 
