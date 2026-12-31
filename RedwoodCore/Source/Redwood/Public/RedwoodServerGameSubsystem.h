@@ -276,10 +276,10 @@ public:
   /**
    * Send a nearby chat message on behalf of a character on this server.
    *
-   * Nearby chat is the one channel a client cannot send: it needs a position
-   * the server vouches for and an audience worked out from the world, and a
-   * client can supply neither honestly. Call this from your Server RPC once
-   * the player has typed something.
+   * Like team chat, a client cannot send this: it needs a position the server
+   * vouches for and an audience worked out from the world, and a client can
+   * supply neither honestly. Call this from your Server RPC once the player has
+   * typed something.
    *
    * `Location` is where they are, and `RecipientCharacterIds` is who is close
    * enough to hear it. You decide who that is, because you know what "close
@@ -292,6 +292,30 @@ public:
     const FString &Message,
     const FVector &Location,
     const TArray<FString> &RecipientCharacterIds
+  );
+
+  /**
+   * Send a team chat message on behalf of a character on this server.
+   *
+   * A client cannot send this, because only your game server knows who is on
+   * which team. Call it from your Server RPC once the player has typed
+   * something.
+   *
+   * `RecipientCharacterIds` is the sender's teammates, listed on every message.
+   * When a player changes teams there is nothing to report: list them with
+   * their new team from then on. The realm records the message and delivers it
+   * to those characters, as long as they are on this server and have joined its
+   * team channel (`JoinRoom` with the `Team` type and this server's instance
+   * id).
+   *
+   * `TeamId` is your own name for the team, up to 64 characters. It is optional
+   * and doesn't affect who receives the message.
+   */
+  void SendTeamChatMessage(
+    const FString &SenderCharacterId,
+    const FString &Message,
+    const TArray<FString> &RecipientCharacterIds,
+    const FString &TeamId = TEXT("")
   );
 
   void SavePersistentItems(

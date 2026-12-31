@@ -2975,6 +2975,42 @@ void URedwoodServerGameSubsystem::SendNearbyChatMessage(
   );
 }
 
+void URedwoodServerGameSubsystem::SendTeamChatMessage(
+  const FString &SenderCharacterId,
+  const FString &Message,
+  const TArray<FString> &RecipientCharacterIds,
+  const FString &TeamId
+) {
+  TSharedPtr<FJsonObject> Payload = MakeShareable(new FJsonObject);
+  Payload->SetStringField(TEXT("id"), InstanceId);
+  Payload->SetStringField(TEXT("senderCharacterId"), SenderCharacterId);
+  Payload->SetStringField(TEXT("body"), Message);
+  if (!TeamId.IsEmpty()) {
+    Payload->SetStringField(TEXT("teamId"), TeamId);
+  }
+
+  TArray<TSharedPtr<FJsonValue>> Recipients;
+  for (const FString &RecipientId : RecipientCharacterIds) {
+    Recipients.Add(MakeShareable(new FJsonValueString(RecipientId)));
+  }
+  Payload->SetArrayField(TEXT("recipientCharacterIds"), Recipients);
+
+  SendToSidecar(
+    TEXT("realm:chat:team:send"),
+    Payload,
+    [](const FRedwoodAnswer &Answer) {
+      if (!Answer.Error.IsEmpty()) {
+        UE_LOG(
+          LogRedwood,
+          Error,
+          TEXT("Failed to send team chat message: %s"),
+          *Answer.Error
+        );
+      }
+    }
+  );
+}
+
 void URedwoodServerGameSubsystem::SavePersistentItems(
   const TArray<FRedwoodSavePersistentItem> &Items,
   FRedwoodPersistentItemsOutputDelegate OnOutput

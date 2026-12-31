@@ -364,6 +364,16 @@ void URedwoodClientChatSubsystem::SendMessageToRoom(
     return;
   }
 
+  if (Type == ERedwoodChatRoomType::Team) {
+    UE_LOG(
+      LogRedwoodChat,
+      Error,
+      TEXT("Team messages are sent by the game server, not the client. See "
+           "URedwoodServerGameSubsystem::SendTeamChatMessage.")
+    );
+    return;
+  }
+
   const bool bCharacterSpace = Type == ERedwoodChatRoomType::Custom
     ? CustomRoomUsesCharacter.FindRef(Id)
     : IsCharacterSpace(Type);
