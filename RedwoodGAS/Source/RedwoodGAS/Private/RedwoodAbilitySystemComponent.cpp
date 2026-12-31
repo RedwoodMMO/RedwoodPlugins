@@ -227,15 +227,10 @@ TSharedPtr<FJsonObject> URedwoodAbilitySystemComponent::SerializeASC() {
 
   TSharedPtr<FJsonObject> JsonObject = MakeShareable(new FJsonObject);
 
-  // timestampMs only has whole seconds. Older versions compare it with a clock
-  // that also only has whole seconds, so the exact time is a separate field.
-  const FDateTime Now = FDateTime::UtcNow();
-  double CurrentTimestampMs = Now.ToUnixTimestamp() * 1000;
-  JsonObject->SetNumberField(TEXT("timestampMs"), CurrentTimestampMs);
-  JsonObject->SetNumberField(
-    TEXT("savedAtMs"),
-    FMath::FloorToDouble(Now.ToUnixTimestampDecimal() * 1000.0)
+  double CurrentTimestampMs = FMath::FloorToDouble(
+    FDateTime::UtcNow().ToUnixTimestampDecimal() * 1000.0
   );
+  JsonObject->SetNumberField(TEXT("timestampMs"), CurrentTimestampMs);
 
   const FTimerManager &TimerManager = World->GetTimerManager();
 
@@ -464,17 +459,10 @@ void URedwoodAbilitySystemComponent::DeserializeASC(TSharedPtr<FJsonObject> Data
     return;
   }
 
+  // Older versions saved whole seconds, so their data can look up to 1 s older
   double TimestampMs = Data->GetNumberField(TEXT("timestampMs"));
-  const FDateTime Now = FDateTime::UtcNow();
-  double CurrentTimestampMs = Now.ToUnixTimestamp() * 1000;
-
-  // Not in data saved by older versions
-  double SavedAtMs = 0;
-  if (Data->TryGetNumberField(TEXT("savedAtMs"), SavedAtMs)) {
-    TimestampMs = SavedAtMs;
-    CurrentTimestampMs = Now.ToUnixTimestampDecimal() * 1000.0;
-  }
-
+  double CurrentTimestampMs =
+    FDateTime::UtcNow().ToUnixTimestampDecimal() * 1000.0;
   double TimeSinceSaveSec = (CurrentTimestampMs - TimestampMs) / 1000.0;
 
   TMap<FActiveGameplayEffectHandle, int32> EffectsToExecutePeriods;
