@@ -11,7 +11,8 @@
 #include "RedwoodSteamClientGameSubsystemMixinLibrary.generated.h"
 
 /**
- * ScriptMixin library adding Steam login to URedwoodClientGameSubsystem.
+ * ScriptMixin library adding Steam login and friends to
+ * URedwoodClientGameSubsystem.
  *
  * URedwoodSteamClientInterface::LoginWithSteam is a static, non-UFUNCTION
  * method that takes the URedwoodClientInterface, which script cannot reach
@@ -36,6 +37,21 @@ public:
     URedwoodSteamClientInterface::LoginWithSteam(
       Subsystem->GetClientInterface(),
       RW_FWD(FRedwoodAuthUpdateDelegate, FRedwoodAuthUpdate, OnUpdate)
+    );
+  }
+
+  UFUNCTION(ScriptCallable)
+  static void ListSteamFriends(
+    URedwoodClientGameSubsystem *Subsystem,
+    const FRedwoodListExternalFriendsOutputDynamicCallback &OnOutput
+  ) {
+    URedwoodSteamClientInterface::ListSteamFriends(
+      Subsystem->GetClientInterface(),
+      RW_FWD(
+        FRedwoodListExternalFriendsOutputDelegate,
+        FRedwoodListExternalFriendsOutput,
+        OnOutput
+      )
     );
   }
 };

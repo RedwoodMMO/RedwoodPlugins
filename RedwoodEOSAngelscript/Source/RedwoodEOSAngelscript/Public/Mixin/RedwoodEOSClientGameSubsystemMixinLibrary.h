@@ -11,7 +11,8 @@
 #include "RedwoodEOSClientGameSubsystemMixinLibrary.generated.h"
 
 /**
- * ScriptMixin library adding EOS login to URedwoodClientGameSubsystem.
+ * ScriptMixin library adding EOS login and friends to
+ * URedwoodClientGameSubsystem.
  *
  * URedwoodEOSClientInterface::LoginWithEOS is a static, non-UFUNCTION method
  * that takes the URedwoodClientInterface, which script cannot reach
@@ -40,6 +41,21 @@ public:
     URedwoodEOSClientInterface::LoginWithEOS(
       Subsystem->GetClientInterface(),
       RW_FWD(FRedwoodAuthUpdateDelegate, FRedwoodAuthUpdate, OnUpdate)
+    );
+  }
+
+  UFUNCTION(ScriptCallable)
+  static void ListEOSFriends(
+    URedwoodClientGameSubsystem *Subsystem,
+    const FRedwoodListExternalFriendsOutputDynamicCallback &OnOutput
+  ) {
+    URedwoodEOSClientInterface::ListEOSFriends(
+      Subsystem->GetClientInterface(),
+      RW_FWD(
+        FRedwoodListExternalFriendsOutputDelegate,
+        FRedwoodListExternalFriendsOutput,
+        OnOutput
+      )
     );
   }
 };

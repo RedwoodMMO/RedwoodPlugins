@@ -498,6 +498,24 @@ public:
   }
 
   UFUNCTION(ScriptCallable)
+  static void LookupExternalFriends(
+    URedwoodClientGameSubsystem *Subsystem,
+    const FString &Provider,
+    const TArray<FString> &ProviderIds,
+    const FRedwoodListExternalFriendsOutputDynamicCallback &OnOutput
+  ) {
+    Subsystem->LookupExternalFriends(
+      Provider,
+      ProviderIds,
+      RW_FWD(
+        FRedwoodListExternalFriendsOutputDelegate,
+        FRedwoodListExternalFriendsOutput,
+        OnOutput
+      )
+    );
+  }
+
+  UFUNCTION(ScriptCallable)
   static void RequestFriend(
     URedwoodClientGameSubsystem *Subsystem,
     const FString &OtherPlayerId,

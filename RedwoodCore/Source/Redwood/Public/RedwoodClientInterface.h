@@ -161,6 +161,17 @@ public:
     ERedwoodFriendListType Filter, FRedwoodListPlayersOutputDelegate OnOutput
   );
 
+  // Finds the Redwood players behind the ids of the player's friends on a
+  // platform. Ids that match no player are left out, and only `Provider`,
+  // `ProviderId`, `bIsRedwoodPlayer`, and `Player` are set. The player must
+  // have logged in with that provider. A long list is looked up in parts: if one
+  // fails, the output has the error and the friends found until then.
+  void LookupExternalFriends(
+    FString Provider,
+    TArray<FString> ProviderIds,
+    FRedwoodListExternalFriendsOutputDelegate OnOutput
+  );
+
   void RequestFriend(
     FString OtherPlayerId, FRedwoodErrorOutputDelegate OnOutput
   );
@@ -478,6 +489,15 @@ private:
     TDelegate OnOutput,
     TRead Read,
     ERedwoodRequestLimit Limit = ERedwoodRequestLimit::Default
+  );
+
+  // Looks up the ids from `Start` on, some at a time, and adds them to `Found`.
+  void LookupExternalFriendsFrom(
+    const FString &Provider,
+    const TArray<FString> &ProviderIds,
+    int32 Start,
+    const TArray<FRedwoodExternalFriend> &Found,
+    FRedwoodListExternalFriendsOutputDelegate OnOutput
   );
 
   // For the sockets' callbacks to call last: the game can open another
