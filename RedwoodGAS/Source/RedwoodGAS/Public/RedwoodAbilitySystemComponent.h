@@ -127,6 +127,34 @@ public:
   UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Redwood")
   TArray<FGameplayAttribute> AttributeInclusionArray;
 
+  /**
+   * When false (default), periodic effects without a duration are paused while
+   * the player is offline: they execute no periods for that time, and continue
+   * with the time that was left until their next period.
+   *
+   * When true, they execute the periods they missed when the player is loaded,
+   * up to MaxInfiniteCatchUpPeriods, unless the effect has the Skip Offline
+   * Periods or Keep Remaining Time component. Consider what that means for a
+   * player who returns after a month before enabling this.
+   *
+   * Effects with a duration always execute the periods they missed, unless they
+   * have one of these components.
+   */
+  UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Redwood")
+  bool bCatchUpInfiniteEffects = false;
+
+  /**
+   * The most periods each effect without a duration executes for the time the
+   * player was offline. They all execute in the same frame. 0 means no limit.
+   */
+  UPROPERTY(
+    EditAnywhere,
+    BlueprintReadWrite,
+    Category = "Redwood",
+    meta = (ClampMin = "0", EditCondition = "bCatchUpInfiniteEffects")
+  )
+  int32 MaxInfiniteCatchUpPeriods = 1000;
+
   UFUNCTION(BlueprintCallable, BlueprintAuthorityOnly, Category = "Redwood")
   void MarkDirty() {
     bDirty = true;
