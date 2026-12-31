@@ -87,3 +87,61 @@ UDELEGATE()
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(
   FRedwoodPlayerOutputDynamicDelegate, FRedwoodPlayerOutput, Data
 );
+
+// A friend from the friends list of a platform, such as Steam or Epic.
+USTRUCT(BlueprintType)
+struct FRedwoodExternalFriend {
+  GENERATED_BODY()
+
+  // The platform's authentication provider in Redwood, such as "steam" or
+  // "epic". Empty in a combined list for a friend from Redwood only.
+  UPROPERTY(BlueprintReadWrite, Category = "Redwood")
+  FString Provider;
+
+  // The friend's id on the platform.
+  UPROPERTY(BlueprintReadWrite, Category = "Redwood")
+  FString ProviderId;
+
+  // The friend's name on the platform.
+  UPROPERTY(BlueprintReadWrite, Category = "Redwood")
+  FString DisplayName;
+
+  // Whether the platform says the friend is online.
+  UPROPERTY(BlueprintReadWrite, Category = "Redwood")
+  bool bPlatformOnline = false;
+
+  // Whether the platform says the friend is playing this game.
+  UPROPERTY(BlueprintReadWrite, Category = "Redwood")
+  bool bPlatformPlayingThisGame = false;
+
+  // Whether the friend has a Redwood account. `Player` is only set if so.
+  UPROPERTY(BlueprintReadWrite, Category = "Redwood")
+  bool bIsRedwoodPlayer = false;
+
+  UPROPERTY(BlueprintReadWrite, Category = "Redwood")
+  FRedwoodPlayer Player;
+};
+
+USTRUCT(BlueprintType)
+struct FRedwoodListExternalFriendsOutput {
+  GENERATED_BODY()
+
+  UPROPERTY(BlueprintReadWrite, Category = "Redwood")
+  FString Error;
+
+  // There can be friends together with an error, when only a part of the work
+  // failed. For a friend with bIsRedwoodPlayer false it's then not known whether
+  // they are a player.
+  UPROPERTY(BlueprintReadWrite, Category = "Redwood")
+  TArray<FRedwoodExternalFriend> Friends;
+};
+
+typedef TDelegate<void(const FRedwoodListExternalFriendsOutput &)>
+  FRedwoodListExternalFriendsOutputDelegate;
+
+UDELEGATE()
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(
+  FRedwoodListExternalFriendsOutputDynamicDelegate,
+  FRedwoodListExternalFriendsOutput,
+  Data
+);

@@ -141,26 +141,97 @@ bool URedwoodAbilitySystemComponent::AddPersistedData(
     return false;
   }
 
-  if (bForce || !URedwoodCommonGameSubsystem::ShouldUseBackend(GetWorld()) || (IsDirty() && (UpdateIntervals <= 0 || UpdateIntervalCounter % UpdateIntervals == 0))) {
-    UpdateIntervalCounter = 0;
-    TSharedPtr<FJsonObject> AbilitySystemObject = SerializeASC();
+  if (IntervalsSinceSave < MAX_int32) {
+    IntervalsSinceSave++;
+  }
 
-    bool bReturnTrue = false;
-    if (AbilitySystemObject.IsValid()) {
-      JsonObject->SetObjectField(TEXT("abilitySystem"), AbilitySystemObject);
-      bReturnTrue = true;
+  bool bSave =
+    bForce || !URedwoodCommonGameSubsystem::ShouldUseBackend(World);
+
+  if (!bSave && IntervalsSinceSave >= UpdateIntervals) {
+    if (!IsDirty() && bMarkDirtyOnAttributeChange && bTrackAttributes) {
+      const TArray<float> Values = CollectTrackedAttributeValues();
+
+      // Compares memory instead of floats because NaN never equals itself,
+      // which would save on every interval
+      if (
+        Values.Num() != SavedAttributeValues.Num() ||
+        FMemory::Memcmp(
+          Values.GetData(),
+          SavedAttributeValues.GetData(),
+          Values.Num() * sizeof(float)
+        ) != 0
+      ) {
+        MarkDirty();
+      }
     }
 
-    bDirty = false;
+    bSave = IsDirty();
+  }
 
-    return bReturnTrue;
-  } else if (URedwoodCommonGameSubsystem::ShouldUseBackend(GetWorld()) && UpdateIntervals > 0) {
-    UpdateIntervalCounter++;
-
+  if (!bSave) {
+    // Stays dirty, so a change is saved once enough intervals have passed
     return false;
   }
 
-  return false;
+  IntervalsSinceSave = 0;
+  bDirty = false;
+
+  TSharedPtr<FJsonObject> AbilitySystemObject = SerializeASC();
+  if (!AbilitySystemObject.IsValid()) {
+    return false;
+  }
+
+  SavedAttributeValues = CollectTrackedAttributeValues();
+  bTrackAttributes = true;
+
+  JsonObject->SetObjectField(TEXT("abilitySystem"), AbilitySystemObject);
+  return true;
+}
+
+bool URedwoodAbilitySystemComponent::ShouldPersistAttribute(
+  const FGameplayAttribute &Attribute
+) const {
+  const bool bListed = AttributeInclusionArray.Contains(Attribute);
+
+  return AttributeInclusionMode == ERedwoodASCInclusionMode::Whitelist
+    ? bListed
+    : !bListed;
+}
+
+TArray<float>
+URedwoodAbilitySystemComponent::CollectTrackedAttributeValues() const {
+  TArray<float> Values;
+
+  for (const UAttributeSet *Set : GetSpawnedAttributes()) {
+    if (!Set) {
+      continue;
+    }
+
+    TArray<FGameplayAttribute> Attributes;
+    UAttributeSet::GetAttributesFromSetClass(Set->GetClass(), Attributes);
+
+    for (const FGameplayAttribute &Attribute : Attributes) {
+      if (
+        !ShouldPersistAttribute(Attribute) ||
+        AttributesIgnoredForDirty.Contains(Attribute)
+      ) {
+        continue;
+      }
+
+      const FGameplayAttributeData *AttributeData =
+        Attribute.GetGameplayAttributeData(Set);
+
+      if (AttributeData) {
+        Values.Add(AttributeData->GetBaseValue());
+        Values.Add(AttributeData->GetCurrentValue());
+      } else {
+        Values.Add(Attribute.GetNumericValue(Set));
+      }
+    }
+  }
+
+  return Values;
 }
 
 void URedwoodAbilitySystemComponent::OnControllerChanged(
@@ -209,6 +280,11 @@ void URedwoodAbilitySystemComponent::RedwoodPlayerStateCharacterUpdatedRun() {
 
     if (IsValid(RedwoodCharacterBackend.AbilitySystem)) {
       DeserializeASC(RedwoodCharacterBackend.AbilitySystem->GetRootObject());
+    }
+
+    // This also runs before the character is known, when nothing is loaded yet
+    if (!RedwoodCharacterBackend.Id.IsEmpty()) {
+      bTrackAttributes = true;
     }
   }
 }
@@ -343,19 +419,9 @@ TSharedPtr<FJsonObject> URedwoodAbilitySystemComponent::SerializeASC() {
     TArray<FGameplayAttribute> OutAttributes;
     UAttributeSet::GetAttributesFromSetClass(Set->GetClass(), OutAttributes);
 
-    TSet<uint32> AttributeInclusionHashes;
-    for (FGameplayAttribute Attribute : AttributeInclusionArray) {
-      if (Attribute.IsValid()) {
-        AttributeInclusionHashes.Add(GetTypeHash(Attribute));
-      }
-    }
-
     TArray<TSharedPtr<FJsonValue>> AttributesObject;
     for (const FGameplayAttribute &Attribute : OutAttributes) {
-      bool bInclusionArrayContainsAttribute =
-        AttributeInclusionHashes.Contains(GetTypeHash(Attribute));
-
-      if ((AttributeInclusionMode == ERedwoodASCInclusionMode::Blacklist && bInclusionArrayContainsAttribute) || (AttributeInclusionMode == ERedwoodASCInclusionMode::Whitelist && !bInclusionArrayContainsAttribute)) {
+      if (!ShouldPersistAttribute(Attribute)) {
         continue;
       }
 

@@ -186,6 +186,13 @@ DECLARE_DYNAMIC_DELEGATE_OneParam(
   FRedwoodPlayerOutputDynamicCallback, FRedwoodPlayerOutput, Data
 );
 
+UDELEGATE()
+DECLARE_DYNAMIC_DELEGATE_OneParam(
+  FRedwoodListExternalFriendsOutputDynamicCallback,
+  FRedwoodListExternalFriendsOutput,
+  Data
+);
+
 // Realms
 
 UDELEGATE()

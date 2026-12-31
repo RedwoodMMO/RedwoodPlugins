@@ -220,8 +220,17 @@ void URedwoodServerGameSubsystem::Deinitialize() {
   }
 
   if (Sidecar.IsValid()) {
-    ISocketIOClientModule::Get().ReleaseNativePointer(Sidecar);
+    // The release closes the connection in the background, and until that ends
+    // events could still call back into this subsystem.
+    const TSharedPtr<FSocketIONative> Closing = MoveTemp(Sidecar);
     Sidecar = nullptr;
+    // ClearAllCallbacks leaves the socket's event listeners in place.
+    const TMap<FString, FSIOBoundEvent> Events = Closing->EventFunctionMap;
+    for (const TPair<FString, FSIOBoundEvent> &Pair : Events) {
+      Closing->UnbindEvent(Pair.Key, Pair.Value.Namespace);
+    }
+    Closing->ClearAllCallbacks();
+    ISocketIOClientModule::Get().ReleaseNativePointer(Closing);
   }
 }
 

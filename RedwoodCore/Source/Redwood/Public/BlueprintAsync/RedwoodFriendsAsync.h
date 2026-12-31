@@ -106,6 +106,59 @@ public:
 };
 
 UCLASS()
+class REDWOOD_API URedwoodAsync_LookupExternalFriends
+  : public UBlueprintAsyncActionBase {
+  GENERATED_BODY()
+public:
+  virtual void Activate() override {
+    Target->LookupExternalFriends(
+      Provider,
+      ProviderIds,
+      FRedwoodListExternalFriendsOutputDelegate::CreateLambda(
+        [this](auto Output) {
+          OnOutput.Broadcast(Output);
+          SetReadyToDestroy();
+        }
+      )
+    );
+  };
+
+  UFUNCTION(
+    BlueprintCallable,
+    meta =
+      (BlueprintInternalUseOnly = "true",
+       Category = "Redwood",
+       WorldContext = "WorldContextObject")
+  )
+  static URedwoodAsync_LookupExternalFriends *LookupExternalFriends(
+    URedwoodClientGameSubsystem *Target,
+    UObject *WorldContextObject,
+    FString Provider,
+    TArray<FString> ProviderIds
+  ) {
+    URedwoodAsync_LookupExternalFriends *Action =
+      NewObject<URedwoodAsync_LookupExternalFriends>();
+    Action->Target = Target;
+    Action->Provider = Provider;
+    Action->ProviderIds = ProviderIds;
+    Action->RegisterWithGameInstance(WorldContextObject);
+    return Action;
+  };
+
+  UPROPERTY(BlueprintAssignable)
+  FRedwoodListExternalFriendsOutputDynamicDelegate OnOutput;
+
+  UPROPERTY()
+  URedwoodClientGameSubsystem *Target;
+
+  UPROPERTY()
+  FString Provider;
+
+  UPROPERTY()
+  TArray<FString> ProviderIds;
+};
+
+UCLASS()
 class REDWOOD_API URedwoodAsync_RequestFriend
   : public UBlueprintAsyncActionBase {
   GENERATED_BODY()

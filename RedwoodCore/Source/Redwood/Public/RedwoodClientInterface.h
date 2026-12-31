@@ -73,6 +73,15 @@ public:
   // It happens each time the player goes to a realm, but not on a reconnect.
   TMulticastDelegate<void(ERedwoodConnection)> OnConnectionCreated;
 
+  // Calls `Handler` on the game thread for each event of this name that comes on
+  // the connection that is there now. Not any more once that is closed or
+  // replaced, also for events that already came but weren't handled yet.
+  void ListenTo(
+    ERedwoodConnection Connection,
+    const TCHAR *Event,
+    TFunction<void(const TSharedPtr<FJsonValue> &)> Handler
+  );
+
   // Sends requests on both connections, and makes sure that they end
   FRedwoodRequests &GetRequests();
 
@@ -195,6 +204,17 @@ public:
 
   void ListFriends(
     ERedwoodFriendListType Filter, FRedwoodListPlayersOutputDelegate OnOutput
+  );
+
+  // Finds the Redwood players behind the ids of the player's friends on a
+  // platform. Ids that match no player are left out, and only `Provider`,
+  // `ProviderId`, `bIsRedwoodPlayer`, and `Player` are set. The player must
+  // have logged in with that provider. A long list is looked up in parts: if one
+  // fails, the output has the error and the friends found until then.
+  void LookupExternalFriends(
+    FString Provider,
+    TArray<FString> ProviderIds,
+    FRedwoodListExternalFriendsOutputDelegate OnOutput
   );
 
   void RequestFriend(
@@ -363,6 +383,9 @@ public:
     FRedwoodRealm InRealm, FRedwoodSocketConnectedDelegate OnRealmConnected
   );
 
+  // Closes the realm connection for good. The player stays logged in.
+  void LeaveRealm();
+
   bool IsRealmConnected(FRedwoodRealm &OutRealm);
   bool IsRealmConnected();
 
@@ -513,6 +536,15 @@ private:
     ERedwoodRequestLimit Limit = ERedwoodRequestLimit::Default
   );
 
+  // Looks up the ids from `Start` on, some at a time, and adds them to `Found`.
+  void LookupExternalFriendsFrom(
+    const FString &Provider,
+    const TArray<FString> &ProviderIds,
+    int32 Start,
+    const TArray<FRedwoodExternalFriend> &Found,
+    FRedwoodListExternalFriendsOutputDelegate OnOutput
+  );
+
   // For the sockets' callbacks to call last: the game can open another
   // connection from here, which deletes the callback.
   void HandleDirectorLost();
@@ -561,6 +593,16 @@ private:
   int32 DirectorReauthenticationAttempts = 0;
   bool bRememberLogin = false;
 
+  // Forgets everything about the realm, before its connection is closed. The
+  // selected character stays if the player goes on to the realm it belongs to.
+  void ResetRealmState(const FString &NextRealmId = FString());
+  // The realm of the selected character: the last one that the player tried to
+  // connect to. Empty if there was none since they left, and then a character
+  // that the game selects is kept on whichever realm comes next.
+  FString CharacterRealmId;
+  // Changes when the answer to an older list of realms must not connect
+  int32 LastFirstRealmRequest = 0;
+
   void InitiateRealmHandshake(
     FRedwoodRealm InRealm, FRedwoodSocketConnectedDelegate OnRealmConnected
   );
@@ -584,9 +626,7 @@ private:
   void BeginRealmReauthentication();
   FTimerHandle ReauthenticationAttemptTimer;
 
-  void HandleRegionsChanged(
-    const FString &Event, const TSharedPtr<FJsonValue> &Message
-  );
+  void HandleRegionsChanged(const TSharedPtr<FJsonValue> &Message);
 
   void InitiatePings();
   UFUNCTION()

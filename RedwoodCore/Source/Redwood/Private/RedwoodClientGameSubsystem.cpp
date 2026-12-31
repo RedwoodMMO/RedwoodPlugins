@@ -367,6 +367,71 @@ void URedwoodClientGameSubsystem::ListFriends(
   }
 }
 
+void URedwoodClientGameSubsystem::LookupExternalFriends(
+  FString Provider,
+  TArray<FString> ProviderIds,
+  FRedwoodListExternalFriendsOutputDelegate OnOutput
+) {
+  if (URedwoodCommonGameSubsystem::ShouldUseBackend(GetWorld())) {
+    ClientInterface->LookupExternalFriends(Provider, ProviderIds, OnOutput);
+  } else {
+    FRedwoodListExternalFriendsOutput Output;
+    Output.Error = TEXT("Cannot look up friends without using a backend");
+    OnOutput.ExecuteIfBound(Output);
+  }
+}
+
+TArray<FRedwoodExternalFriend> URedwoodClientGameSubsystem::CombineFriendLists(
+  const TArray<FRedwoodPlayer> &RedwoodFriends,
+  const TArray<FRedwoodExternalFriend> &ExternalFriends
+) {
+  TArray<FRedwoodExternalFriend> Combined;
+  TMap<FString, int32> IndexByPlayerId;
+
+  for (const FRedwoodExternalFriend &Friend : ExternalFriends) {
+    if (Friend.bIsRedwoodPlayer) {
+      // The same player can be a friend on more than one platform.
+      if (const int32 *Index = IndexByPlayerId.Find(Friend.Player.PlayerId)) {
+        FRedwoodExternalFriend &Existing = Combined[*Index];
+        Existing.bPlatformOnline |= Friend.bPlatformOnline;
+        Existing.bPlatformPlayingThisGame |= Friend.bPlatformPlayingThisGame;
+        continue;
+      }
+      IndexByPlayerId.Add(Friend.Player.PlayerId, Combined.Num());
+    }
+    Combined.Add(Friend);
+  }
+
+  for (const FRedwoodPlayer &Player : RedwoodFriends) {
+    if (!IndexByPlayerId.Contains(Player.PlayerId)) {
+      IndexByPlayerId.Add(Player.PlayerId, Combined.Num());
+      FRedwoodExternalFriend &Friend = Combined.AddDefaulted_GetRef();
+      Friend.DisplayName = Player.Nickname;
+      Friend.bIsRedwoodPlayer = true;
+      Friend.Player = Player;
+    }
+  }
+
+  const auto GetRank = [](const FRedwoodExternalFriend &Friend) {
+    if (Friend.Player.bPlaying || Friend.bPlatformPlayingThisGame) {
+      return 0;
+    }
+    return Friend.Player.bOnline || Friend.bPlatformOnline ? 1 : 2;
+  };
+  Combined.StableSort([&GetRank](
+                        const FRedwoodExternalFriend &A,
+                        const FRedwoodExternalFriend &B
+                      ) {
+    const int32 RankA = GetRank(A);
+    const int32 RankB = GetRank(B);
+    return RankA != RankB
+      ? RankA < RankB
+      : A.DisplayName.Compare(B.DisplayName, ESearchCase::IgnoreCase) < 0;
+  });
+
+  return Combined;
+}
+
 void URedwoodClientGameSubsystem::RequestFriend(
   FString OtherPlayerId, FRedwoodErrorOutputDelegate OnOutput
 ) {
@@ -865,6 +930,12 @@ void URedwoodClientGameSubsystem::InitializeRealmConnection(
   } else {
     FRedwoodSocketConnected Output;
     OnRealmConnected.ExecuteIfBound(Output);
+  }
+}
+
+void URedwoodClientGameSubsystem::LeaveRealm() {
+  if (URedwoodCommonGameSubsystem::ShouldUseBackend(GetWorld())) {
+    ClientInterface->LeaveRealm();
   }
 }
 
