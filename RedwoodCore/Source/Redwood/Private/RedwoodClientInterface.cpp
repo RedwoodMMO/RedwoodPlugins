@@ -248,6 +248,36 @@ void URedwoodClientInterface::CloseConnection(
   GetRequests().ConnectionLost(Closing);
 }
 
+void URedwoodClientInterface::ListenTo(
+  ERedwoodConnection Connection,
+  const TCHAR *Event,
+  TFunction<void(const TSharedPtr<FJsonValue> &)> Handler
+) {
+  const TSharedPtr<FSocketIONative> Socket = GetConnection(Connection);
+  if (!Socket.IsValid()) {
+    return;
+  }
+  TWeakObjectPtr<URedwoodClientInterface> WeakThis(this);
+  TWeakPtr<FSocketIONative> WeakSocket(Socket);
+  Socket->OnEvent(
+    Event,
+    [WeakThis, WeakSocket, Connection, Handler](
+      const FString &, const TSharedPtr<FJsonValue> &Message
+    ) {
+      // It may have waited for the game thread since before the connection was
+      // closed, which only removes the listeners.
+      const URedwoodClientInterface *This = WeakThis.Get();
+      const TSharedPtr<FSocketIONative> Sender = WeakSocket.Pin();
+      if (This && Sender.IsValid() &&
+          Sender == This->GetConnection(Connection)) {
+        Handler(Message);
+      }
+    },
+    TEXT("/"),
+    ESIOThreadOverrideOption::USE_GAME_THREAD
+  );
+}
+
 void URedwoodClientInterface::SendRequest(
   ERedwoodConnection Connection,
   const TCHAR *Event,
@@ -362,7 +392,7 @@ void URedwoodClientInterface::InitializeDirectorConnection(
   bSentDirectorConnected = false;
   bDirectorDisconnected = true;
 
-  GetPlugins()->BindEvents(Director, ERedwoodPluginHost::Director);
+  GetPlugins()->BindEvents(ERedwoodPluginHost::Director);
   GetSagas()->BindEvents(Director);
   OnConnectionCreated.Broadcast(ERedwoodConnection::Director);
 
@@ -534,7 +564,7 @@ bool URedwoodClientInterface::IsDirectorConnected() {
 }
 
 void URedwoodClientInterface::HandleRegionsChanged(
-  const FString &Event, const TSharedPtr<FJsonValue> &Message
+  const TSharedPtr<FJsonValue> &Message
 ) {
   FRedwoodRegionsChanged MessageStruct;
   USIOJConvert::JsonObjectToUStruct(
@@ -642,11 +672,17 @@ void URedwoodClientInterface::HandlePingResult(
 ) {
   URedwoodSettings *RedwoodSettings = GetMutableDefault<URedwoodSettings>();
 
+  bool bIsCurrentRegion = false;
   for (auto Itr : Regions) {
     if (Itr.Value->Url == TargetAddress) {
       Itr.Value->RTTs.Add(RTT);
+      bIsCurrentRegion = true;
       break;
     }
+  }
+  if (!bIsCurrentRegion) {
+    // Sent before the regions changed or the player left the realm
+    return;
   }
 
   for (auto Itr : Regions) {
@@ -732,13 +768,11 @@ void URedwoodClientInterface::Logout() {
     PlayerId = TEXT("");
     AuthToken = TEXT("");
     bAuthenticated = false;
-    bRealmAuthenticated = false;
-    bSelectingCharacter = false;
 
     SaveLogin(TEXT(""), TEXT(""));
   }
 
-  TimerManager.ClearTimer(ReauthenticationAttemptTimer);
+  ResetRealmState();
   CloseConnection(Realm);
 
   // They were made as the player who left
@@ -1868,11 +1902,20 @@ void URedwoodClientInterface::ListRealms(
 void URedwoodClientInterface::InitializeConnectionForFirstRealm(
   FRedwoodSocketConnectedDelegate OnRealmConnected
 ) {
+  const int32 Request = ++LastFirstRealmRequest;
   ListRealms(FRedwoodListRealmsOutputDelegate::CreateLambda(
-    [this, OnRealmConnected](const FRedwoodListRealmsOutput &Output) {
+    [this, Request, OnRealmConnected](const FRedwoodListRealmsOutput &Output) {
       if (!Output.Error.IsEmpty()) {
         FRedwoodSocketConnected ConnectionResult;
         ConnectionResult.Error = Output.Error;
+        OnRealmConnected.ExecuteIfBound(ConnectionResult);
+        return;
+      }
+
+      if (Request != LastFirstRealmRequest) {
+        FRedwoodSocketConnected ConnectionResult;
+        ConnectionResult.Error =
+          TEXT("The realm was left, or another realm connection was started.");
         OnRealmConnected.ExecuteIfBound(ConnectionResult);
         return;
       }
@@ -1902,6 +1945,54 @@ void URedwoodClientInterface::InitializeRealmConnection(
   InitiateRealmHandshake(InRealm, OnRealmConnected);
 }
 
+void URedwoodClientInterface::LeaveRealm() {
+  ResetRealmState();
+  const int32 Handshake = LastRealmHandshake;
+  CloseConnection(Realm);
+  // The callbacks can connect to a realm, which already ended the rest.
+  if (Handshake != LastRealmHandshake) {
+    return;
+  }
+  EndTicket(
+    ERedwoodTicketingUpdateType::TicketError,
+    RedwoodRequestErrors::ConnectionLost
+  );
+  if (Handshake != LastRealmHandshake) {
+    return;
+  }
+  EndRealmHandshake(TEXT("Left the realm."));
+}
+
+void URedwoodClientInterface::ResetRealmState(const FString &NextRealmId) {
+  // Answers of a handshake that isn't through don't count any more
+  LastRealmHandshake++;
+  LastFirstRealmRequest++;
+  TimerManager.ClearTimer(ReauthenticationAttemptTimer);
+  TimerManager.ClearTimer(PingTimer);
+
+  CurrentRealm = FRedwoodRealm();
+  CurrentRealmId.Empty();
+  bSentRealmConnected = false;
+  bRealmDisconnected = true;
+  bRealmAuthenticated = false;
+  bSelectingCharacter = false;
+  LastCharacterSelection++;
+
+  CurrentParty = FRedwoodParty();
+  ServerConnection.Empty();
+  ServerToken.Empty();
+  Regions.Empty();
+  PingAverages.Empty();
+
+  const bool bMayKeepCharacter = !NextRealmId.IsEmpty() &&
+    (CharacterRealmId.IsEmpty() || CharacterRealmId == NextRealmId);
+  if (!bMayKeepCharacter) {
+    SelectedCharacterId.Empty();
+    CharacterNamesById.Empty();
+  }
+  CharacterRealmId = NextRealmId;
+}
+
 void URedwoodClientInterface::InitiateRealmHandshake(
   FRedwoodRealm InRealm, FRedwoodSocketConnectedDelegate OnRealmConnected
 ) {
@@ -1912,13 +2003,10 @@ void URedwoodClientInterface::InitiateRealmHandshake(
     return;
   }
 
-  CurrentRealm = FRedwoodRealm();
-  bRealmAuthenticated = false;
-  bSelectingCharacter = false;
-  TimerManager.ClearTimer(ReauthenticationAttemptTimer);
+  ResetRealmState(InRealm.Id);
   const FRedwoodSocketConnectedDelegate Previous = OnFirstRealmHandshake;
   OnFirstRealmHandshake = OnRealmConnected;
-  const int32 Handshake = ++LastRealmHandshake;
+  const int32 Handshake = LastRealmHandshake;
   // Otherwise its events would still arrive
   CloseConnection(Realm);
   EndTicket(
@@ -1953,8 +2041,6 @@ void URedwoodClientInterface::InitiateRealmHandshake(
       );
       BindRealmEvents();
       OnConnectionCreated.Broadcast(ERedwoodConnection::Realm);
-      bSentRealmConnected = false;
-      bRealmDisconnected = true;
 
       Realm->OnReconnectionCallback = [InRealm, this](
                                         unsigned ReconnectionAttempt,
@@ -2165,44 +2251,42 @@ void URedwoodClientInterface::FinalizeRealmHandshake(const FString &Token) {
 }
 
 void URedwoodClientInterface::BindRealmEvents() {
-  GetPlugins()->BindEvents(Realm, ERedwoodPluginHost::Realm);
+  GetPlugins()->BindEvents(ERedwoodPluginHost::Realm);
 
-  Realm->OnEvent(
+  ListenTo(
+    ERedwoodConnection::Realm,
     TEXT("realm:regions"),
-    [this](const FString &Event, const TSharedPtr<FJsonValue> &Message) {
-      HandleRegionsChanged(Event, Message);
-    },
-    TEXT("/"),
-    ESIOThreadOverrideOption::USE_GAME_THREAD
+    [this](const TSharedPtr<FJsonValue> &Message) {
+      HandleRegionsChanged(Message);
+    }
   );
 
-  Realm->OnEvent(
+  ListenTo(
+    ERedwoodConnection::Realm,
     TEXT("realm:ticketing:update"),
-    [this](const FString &Event, const TSharedPtr<FJsonValue> &Message) {
+    [this](const TSharedPtr<FJsonValue> &Message) {
       FRedwoodTicketingUpdate Update;
       Update.Type = ERedwoodTicketingUpdateType::Update;
       Update.Message = Message->AsObject()->GetStringField(TEXT("message"));
       OnTicketingUpdate.ExecuteIfBound(Update);
-    },
-    TEXT("/"),
-    ESIOThreadOverrideOption::USE_GAME_THREAD
+    }
   );
 
-  Realm->OnEvent(
+  ListenTo(
+    ERedwoodConnection::Realm,
     TEXT("realm:ticketing:ticket-error"),
-    [this](const FString &Event, const TSharedPtr<FJsonValue> &Message) {
+    [this](const TSharedPtr<FJsonValue> &Message) {
       EndTicket(
         ERedwoodTicketingUpdateType::TicketError,
         Message->AsObject()->GetStringField(TEXT("error"))
       );
-    },
-    TEXT("/"),
-    ESIOThreadOverrideOption::USE_GAME_THREAD
+    }
   );
 
-  Realm->OnEvent(
+  ListenTo(
+    ERedwoodConnection::Realm,
     TEXT("realm:servers:connect-to-instance"),
-    [this](const FString &Event, const TSharedPtr<FJsonValue> &Message) {
+    [this](const TSharedPtr<FJsonValue> &Message) {
       TSharedPtr<FJsonObject> MessageObject = Message->AsObject();
 
       bool bShouldStitch = MessageObject->GetBoolField(TEXT("shouldStitch"));
@@ -2217,14 +2301,13 @@ void URedwoodClientInterface::BindRealmEvents() {
         FString ConsoleCommand = GetConnectionConsoleCommand();
         OnRequestToJoinServer.Broadcast(ConsoleCommand);
       }
-    },
-    TEXT("/"),
-    ESIOThreadOverrideOption::USE_GAME_THREAD
+    }
   );
 
-  Realm->OnEvent(
+  ListenTo(
+    ERedwoodConnection::Realm,
     TEXT("realm:parties:invites:alert"),
-    [this](const FString &Event, const TSharedPtr<FJsonValue> &Message) {
+    [this](const TSharedPtr<FJsonValue> &Message) {
       TSharedPtr<FJsonObject> MessageObject = Message->AsObject();
 
       TSharedPtr<FJsonObject> InviteObject =
@@ -2233,47 +2316,42 @@ void URedwoodClientInterface::BindRealmEvents() {
         URedwoodCommonGameSubsystem::ParsePartyInvite(InviteObject);
 
       OnPartyInvited.Broadcast(Invite);
-    },
-    TEXT("/"),
-    ESIOThreadOverrideOption::USE_GAME_THREAD
+    }
   );
 
-  Realm->OnEvent(
+  ListenTo(
+    ERedwoodConnection::Realm,
     TEXT("realm:parties:changed"),
-    [this](const FString &Event, const TSharedPtr<FJsonValue> &Message) {
+    [this](const TSharedPtr<FJsonValue> &Message) {
       TSharedPtr<FJsonObject> MessageObject = Message->AsObject();
 
       TSharedPtr<FJsonObject> PartyObject =
         MessageObject->GetObjectField(TEXT("party"));
       CurrentParty = URedwoodCommonGameSubsystem::ParseParty(PartyObject);
       OnPartyUpdated.Broadcast(CurrentParty);
-    },
-    TEXT("/"),
-    ESIOThreadOverrideOption::USE_GAME_THREAD
+    }
   );
 
-  Realm->OnEvent(
+  ListenTo(
+    ERedwoodConnection::Realm,
     TEXT("realm:parties:kick"),
-    [this](const FString &Event, const TSharedPtr<FJsonValue> &Message) {
+    [this](const TSharedPtr<FJsonValue> &Message) {
       CurrentParty = FRedwoodParty();
       OnPartyKicked.Broadcast();
-    },
-    TEXT("/"),
-    ESIOThreadOverrideOption::USE_GAME_THREAD
+    }
   );
 
-  Realm->OnEvent(
+  ListenTo(
+    ERedwoodConnection::Realm,
     TEXT("realm:parties:emote"),
-    [this](const FString &Event, const TSharedPtr<FJsonValue> &Message) {
+    [this](const TSharedPtr<FJsonValue> &Message) {
       TSharedPtr<FJsonObject> MessageObject = Message->AsObject();
 
       FString TargetPlayerId = MessageObject->GetStringField(TEXT("playerId"));
       FString Emote = MessageObject->GetStringField(TEXT("emote"));
 
       OnPartyEmoteReceived.Broadcast(TargetPlayerId, Emote);
-    },
-    TEXT("/"),
-    ESIOThreadOverrideOption::USE_GAME_THREAD
+    }
   );
 }
 

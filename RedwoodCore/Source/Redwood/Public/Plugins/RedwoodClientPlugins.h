@@ -83,17 +83,14 @@ public:
   // For URedwoodClientInterface.
   void Initialize(URedwoodClientInterface *InClient);
   void Shutdown();
-  void BindEvents(
-    const TSharedPtr<FSocketIONative> &Socket, ERedwoodPluginHost Host
-  );
+  void BindEvents(ERedwoodPluginHost Host);
 
 protected:
   virtual const TCHAR *GetCallEvent() const override {
     return TEXT("plugin:call");
   }
   virtual FRedwoodRequests *GetRequests() const override;
-  // Which connection serves a host is decided only here and in BindEvents'
-  // callers.
+  // Which connection serves a host is decided only here and in BindEvents.
   virtual TSharedPtr<FSocketIONative> GetReadySocket(ERedwoodPluginHost Host
   ) const override;
   virtual FString GetNotReadyReason(ERedwoodPluginHost Host) const override;

@@ -41,6 +41,9 @@ public:
     Redwood->OnDirectorAuthFailed.AddDynamic(
       this, &UReconnectTestEvents::HandleRefused
     );
+    Redwood->OnRealmConnectionLost.AddDynamic(
+      this, &UReconnectTestEvents::HandleRealmLost
+    );
     Redwood->OnRealmConnectionReestablished.AddDynamic(
       this, &UReconnectTestEvents::HandleRealmBack
     );
@@ -51,6 +54,7 @@ public:
 
   int32 DirectorLost = 0;
   int32 DirectorBack = 0;
+  int32 RealmLost = 0;
   int32 RealmBack = 0;
   int32 Refused = 0;
 
@@ -61,6 +65,10 @@ public:
   UFUNCTION()
   void HandleDirectorBack() {
     DirectorBack++;
+  }
+  UFUNCTION()
+  void HandleRealmLost() {
+    RealmLost++;
   }
   UFUNCTION()
   void HandleRealmBack() {

@@ -295,6 +295,10 @@ public:
 
   void ListRealms(FRedwoodListRealmsOutputDelegate OnOutput);
 
+  // The two functions below replace the realm connection if there is one, so
+  // there is no need to call LeaveRealm before. The selected character is kept
+  // only if it is the same realm.
+
   // This is a helper function for scenarios that only have a single realm
   // (i.e. games that only have one realm or during dev/testing environments).
   // It calls ListRealms and then InitializeRealmConnection for the first realm returned.
@@ -304,6 +308,12 @@ public:
   void InitializeRealmConnection(
     FRedwoodRealm InRealm, FRedwoodSocketConnectedDelegate OnRealmConnected
   );
+
+  // Closes the realm connection for good, for example in the main menu. The
+  // player stays logged in, but isn't in a queue any more and has no selected
+  // character. OnRealmConnectionLost doesn't fire, because nothing reconnects.
+  UFUNCTION(BlueprintCallable, Category = "Redwood")
+  void LeaveRealm();
 
   UFUNCTION(BlueprintPure, Category = "Redwood")
   bool IsRealmConnected(FRedwoodRealm &OutRealm);

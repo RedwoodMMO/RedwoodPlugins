@@ -73,6 +73,15 @@ public:
   // It happens each time the player goes to a realm, but not on a reconnect.
   TMulticastDelegate<void(ERedwoodConnection)> OnConnectionCreated;
 
+  // Calls `Handler` on the game thread for each event of this name that comes on
+  // the connection that is there now. Not any more once that is closed or
+  // replaced, also for events that already came but weren't handled yet.
+  void ListenTo(
+    ERedwoodConnection Connection,
+    const TCHAR *Event,
+    TFunction<void(const TSharedPtr<FJsonValue> &)> Handler
+  );
+
   // Sends requests on both connections, and makes sure that they end
   FRedwoodRequests &GetRequests();
 
@@ -318,6 +327,9 @@ public:
     FRedwoodRealm InRealm, FRedwoodSocketConnectedDelegate OnRealmConnected
   );
 
+  // Closes the realm connection for good. The player stays logged in.
+  void LeaveRealm();
+
   bool IsRealmConnected(FRedwoodRealm &OutRealm);
   bool IsRealmConnected();
 
@@ -505,6 +517,16 @@ private:
   int32 DirectorReauthenticationAttempts = 0;
   bool bRememberLogin = false;
 
+  // Forgets everything about the realm, before its connection is closed. The
+  // selected character stays if the player goes on to the realm it belongs to.
+  void ResetRealmState(const FString &NextRealmId = FString());
+  // The realm of the selected character: the last one that the player tried to
+  // connect to. Empty if there was none since they left, and then a character
+  // that the game selects is kept on whichever realm comes next.
+  FString CharacterRealmId;
+  // Changes when the answer to an older list of realms must not connect
+  int32 LastFirstRealmRequest = 0;
+
   void InitiateRealmHandshake(
     FRedwoodRealm InRealm, FRedwoodSocketConnectedDelegate OnRealmConnected
   );
@@ -528,9 +550,7 @@ private:
   void BeginRealmReauthentication();
   FTimerHandle ReauthenticationAttemptTimer;
 
-  void HandleRegionsChanged(
-    const FString &Event, const TSharedPtr<FJsonValue> &Message
-  );
+  void HandleRegionsChanged(const TSharedPtr<FJsonValue> &Message);
 
   void InitiatePings();
   UFUNCTION()

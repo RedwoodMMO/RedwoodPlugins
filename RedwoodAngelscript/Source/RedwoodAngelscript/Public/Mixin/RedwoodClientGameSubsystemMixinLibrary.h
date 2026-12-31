@@ -15,8 +15,8 @@ class USIOJsonObject;
  * ScriptMixin library exposing URedwoodClientGameSubsystem's delegate-callback
  * API to Angelscript. Methods already marked UFUNCTION in RedwoodCore
  * (IsLoggedIn, GetPlayerId, GetNickname, Logout, SetSelectedCharacter,
- * GetRegions, IsDirectorConnected, IsRealmConnected, GetCachedParty,
- * SendEmoteToParty, GetConnectionConsoleCommand,
+ * GetRegions, IsDirectorConnected, IsRealmConnected, LeaveRealm,
+ * GetCachedParty, SendEmoteToParty, GetConnectionConsoleCommand,
  * CancelWaitingForAccountVerification) are visible to script already and are
  * deliberately not duplicated here.
  */
